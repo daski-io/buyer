@@ -10,12 +10,22 @@ import { CliError } from "./errors.js";
 
 export interface ParsedArgs {
   command: string[];
+  /** Each flag's last value. */
   flags: Record<string, string | boolean>;
+  /** Every value each flag was given, in order: read by repeatable flags such as `--file`. */
+  lists: Record<string, (string | boolean)[]>;
 }
 
 export function parseArgs(argv: string[]): ParsedArgs {
   const command: string[] = [];
-  const flags: Record<string, string | boolean> = {};
+  // Without a prototype, so a flag named like a built-in property (--constructor,
+  // --toString, --__proto__) is an ordinary unknown flag, never an inherited one.
+  const flags = Object.create(null) as Record<string, string | boolean>;
+  const lists = Object.create(null) as Record<string, (string | boolean)[]>;
+  const set = (key: string, value: string | boolean) => {
+    flags[key] = value;
+    (lists[key] ??= []).push(value);
+  };
   let index = 0;
   for (; index < argv.length; index += 1) {
     const token = argv[index]!;
@@ -25,17 +35,17 @@ export function parseArgs(argv: string[]): ParsedArgs {
     const [key, inlineValue] = name.includes("=")
       ? [name.slice(0, name.indexOf("=")), name.slice(name.indexOf("=") + 1)]
       : [name, undefined];
-    if (inlineValue !== undefined) { flags[key] = inlineValue; continue; }
+    if (inlineValue !== undefined) { set(key, inlineValue); continue; }
     const next = argv[index + 1];
     if (next !== undefined && !next.startsWith("-")) {
-      flags[key] = next;
+      set(key, next);
       index += 1;
     } else {
-      flags[key] = true;
+      set(key, true);
     }
   }
   command.push(...argv.slice(index));
-  return { command, flags };
+  return { command, flags, lists };
 }
 
 export function stringFlag(
@@ -52,6 +62,23 @@ export function stringFlag(
     });
   }
   return value;
+}
+
+/** Every value of a repeatable flag, in order; each must have a value. */
+export function listFlag(
+  lists: Record<string, (string | boolean)[]>,
+  name: string,
+): string[] {
+  return (lists[name] ?? []).map((value) => {
+    if (typeof value !== "string") {
+      throw new CliError({
+        code: "DASKI_FLAG_NEEDS_VALUE",
+        message: `--${name} needs a value.`,
+        remediation: `Pass a value, e.g. --${name} <value>`,
+      });
+    }
+    return value;
+  });
 }
 
 export function boolFlag(flags: Record<string, string | boolean>, name: string): boolean {

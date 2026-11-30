@@ -1,7 +1,8 @@
 /**
  * The command surface an agent reads: `daski help` says the package is a
  * command-line tool with no library API and lists the asset and free-skill
- * commands; `--input` takes one JSON object, inline or from a file.
+ * commands; `--input` takes one JSON object, inline or from a file; `--file`
+ * repeats, one `<field>=<path>` each.
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -10,7 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { inputFlag } from "../src/cli/args.js";
+import { assertKnownFlags, inputFlag, listFlag, parseArgs } from "../src/cli/args.js";
 import { CliError } from "../src/cli/errors.js";
 import { gatewayRefusalRemediation, stillBeingDelivered } from "../src/gateway/client.js";
 import { purchaseFailure } from "../src/gateway/purchase.js";
@@ -43,6 +44,27 @@ test("help says it is a command-line tool, not a library, and lists the delivera
   assert.match(stdout, /asset action --provider <id> --asset <providerAssetId\|identifier> --action <actionId>/);
   assert.match(stdout, /asset list \[--provider <id>\]/);
   assert.match(stdout, /free-skill --provider <id> --skill <skillId>/);
+  assert.match(stdout, /\[--file <field>=<path>\]\.\.\./);
+  assert.match(stdout, /--file logoUrl=\.\/logo\.png/);
+});
+
+test("--file repeats, each value a <field>=<path>, and a bad one is refused before anything is fetched", () => {
+  const parsed = parseArgs(["free-skill", "--file", "logoUrl=./a.png", "--file=backUrl=./b=c.svg", "--json"]);
+  assert.deepEqual(listFlag(parsed.lists, "file"), ["logoUrl=./a.png", "backUrl=./b=c.svg"]);
+  assert.equal(parsed.flags.file, "backUrl=./b=c.svg", "the last value stays the flag's value");
+  assert.deepEqual(listFlag(parsed.lists, "absent"), []);
+  assert.throws(() => listFlag(parseArgs(["--file"]).lists, "file"), code("DASKI_FLAG_NEEDS_VALUE"));
+
+  const base = ["free-skill", "--provider", "8327", "--skill", "preview-merchandise", "--json"];
+  const malformed = daski([...base, "--file", "logo.png"]);
+  assert.notEqual(malformed.status, 0);
+  assert.equal(JSON.parse(malformed.stdout).error, "DASKI_FLAG_INVALID");
+  const twice = daski([...base, "--file", "logoUrl=a.png", "--file", "logoUrl=b.png"]);
+  assert.equal(JSON.parse(twice.stdout).error, "DASKI_FLAG_INVALID");
+  const missing = daski([...base, "--file", "logoUrl=/nonexistent/daski-logo.png"]);
+  assert.equal(JSON.parse(missing.stdout).error, "DASKI_FILE_UNREADABLE");
+  const conflict = daski([...base, "--input", '{"logoUrl":"https://example.com/l.png"}', "--file", "logoUrl=/nonexistent/l.png"]);
+  assert.equal(JSON.parse(conflict.stdout).error, "DASKI_FILE_INPUT_CONFLICT");
 });
 
 test("the new commands refuse unknown flags and missing values before doing anything", () => {
@@ -62,6 +84,23 @@ test("the new commands refuse unknown flags and missing values before doing anyt
   assert.equal(JSON.parse(subcommand.stdout).error, "DASKI_UNKNOWN_SUBCOMMAND");
   const wait = daski(["free-skill", "--provider", "8327", "--skill", "get-pricing", "--wait", "soon", "--json"]);
   assert.equal(JSON.parse(wait.stdout).error, "DASKI_FLAG_INVALID");
+});
+
+test("a flag named like a built-in property is an unknown flag, never an inherited one", () => {
+  const names = ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__", "isPrototypeOf"];
+  for (const name of names) {
+    const parsed = parseArgs(["doctor", `--${name}`, "x", "--json"]);
+    assert.throws(() => assertKnownFlags(parsed.flags, ["json"]),
+      (error: unknown) => code("DASKI_UNKNOWN_FLAG")(error) && (error as CliError).message.includes(`--${name}`), name);
+    assert.deepEqual(listFlag(parsed.lists, name), ["x"], name);
+  }
+  assert.deepEqual(listFlag(parseArgs([]).lists, "constructor"), [], "no flag given, no value");
+  for (const [command, name] of [["free-skill", "constructor"], ["free-skill", "__proto__"], ["doctor", "toString"],
+    ["budget", "valueOf"], ["order", "hasOwnProperty"]] as const) {
+    const run = daski([command, ...(command === "order" ? ["status", "ord_9"] : []), `--${name}`, "--json"]);
+    assert.notEqual(run.status, 0, `${command} --${name}`);
+    assert.equal(JSON.parse(run.stdout).error, "DASKI_UNKNOWN_FLAG", `${command} --${name}`);
+  }
 });
 
 test("--input is one JSON object, inline or from --input-file, never both", () => {

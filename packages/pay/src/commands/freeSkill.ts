@@ -17,14 +17,22 @@
  * service registry, the same place the website and MCP read them from; the
  * endpoint is the JSON-RPC interface the service's agent card publishes.
  * The answer is provider-authored data.
+ *
+ * `--file <field>=<path>` attaches a local file to a field the skill
+ * declares as a file input: the file is checked, uploaded to the provider,
+ * and the reference the provider returns takes the field's place in the
+ * input (see fileUpload.ts).
  */
 import { randomUUID } from "node:crypto";
 import { accessSync, constants } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { CliError } from "../cli/errors.js";
 import { loadConfig } from "../config.js";
-import { ServiceDirectory, type Fetch, type PublicService } from "../gateway/services.js";
+import { ServiceDirectory, type Fetch, type FileInput, type PublicService } from "../gateway/services.js";
 import { writePrivateFile } from "./asset.js";
+import {
+  checkFiles, inspectFile, parseFileArguments, refuseInputConflict, uploadFile, type UploadSummary,
+} from "./fileUpload.js";
 
 export const DASKI_A2A_EXTENSION = "https://daski.io/a2a/v1";
 const PROVIDER_ID = /^[1-9]\d*$/;
@@ -57,6 +65,8 @@ export interface FreeSkillOptions {
   /** The service's slug or bytes32 id, when the provider offers the skill in more than one. */
   service?: string | undefined;
   input?: Record<string, unknown> | undefined;
+  /** `--file` values, `<field>=<path>`: local files for fields the skill declares as file inputs. */
+  files?: readonly string[] | undefined;
   /** Write the provider's answer to this file instead of printing it. */
   output?: string | undefined;
   /** How long to poll a task the provider is still working on, in seconds. Default 30. */
@@ -70,18 +80,22 @@ interface FreeSkillTarget {
   service: PublicService;
   name: string;
   documentationUrl: string | null;
+  fileInputs: FileInput[];
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-/** The free skills a service serves on its own endpoint: open free skills, and free listings that need no asset. */
-function freeSkillsOf(service: PublicService): { skillId: string; name: string; documentationUrl: string | null }[] {
+/**
+ * The free skills a service serves on its own endpoint: open free skills, and
+ * free listings that need no asset. Only an open free skill declares file inputs.
+ */
+function freeSkillsOf(service: PublicService): (Omit<FreeSkillTarget, "service"> & { skillId: string })[] {
   return [
-    ...service.freeSkills.map(({ skillId, name, documentationUrl }) => ({ skillId, name, documentationUrl })),
+    ...service.freeSkills.map(({ skillId, name, documentationUrl, fileInputs }) => ({ skillId, name, documentationUrl, fileInputs })),
     ...service.skills.filter((skill) => !skill.paymentRequired && !skill.requiresAssetOwnership)
-      .map(({ skillId, name, documentationUrl }) => ({ skillId, name: name ?? skillId, documentationUrl })),
+      .map(({ skillId, name, documentationUrl }) => ({ skillId, name: name ?? skillId, documentationUrl, fileInputs: [] })),
   ];
 }
 
@@ -96,7 +110,7 @@ export function selectFreeSkill(
   const matches = scoped.flatMap((service) => freeSkillsOf(service)
     .filter((skill) => skill.skillId === skillId)
     .slice(0, 1)
-    .map((skill) => ({ service, name: skill.name, documentationUrl: skill.documentationUrl })));
+    .map((skill) => ({ service, name: skill.name, documentationUrl: skill.documentationUrl, fileInputs: skill.fileInputs })));
   if (matches.length === 1) return matches[0]!;
   const available = services.map((service) => ({
     service: service.slug,
@@ -279,11 +293,15 @@ async function rpc(endpoint: string, body: Record<string, unknown>, fetchImpl: F
   return answer;
 }
 
-function refusal(endpoint: string, skillId: string, error: unknown, documentationUrl: string | null): CliError {
+function refusal(endpoint: string, skillId: string, error: unknown, target: FreeSkillTarget, uploaded: boolean): CliError {
   const detail = isRecord(error) ? error : {};
   const code = typeof detail.code === "number" ? detail.code : undefined;
-  const docs = docsLink(documentationUrl);
-  const see = docs ? ` The skill's documentation: ${docs}` : "";
+  const docs = docsLink(target.documentationUrl);
+  // After an upload, the reuse advice withUploads adds is the one instruction about files.
+  const files = target.fileInputs.length > 0 && !uploaded
+    ? ` To attach a local file instead of a link, use --file <field>=<path> with ${target.fileInputs.map((item) => item.field).join(" or ")}.`
+    : "";
+  const see = `${files}${docs ? ` The skill's documentation: ${docs}` : ""}`;
   return new CliError({
     code: "DASKI_FREE_SKILL_REFUSED",
     message: `The provider refused ${skillId} (JSON-RPC error ${code ?? "without a code"}); its reason is in providerMessage.`,
@@ -298,7 +316,29 @@ function refusal(endpoint: string, skillId: string, error: unknown, documentatio
   });
 }
 
-/** `daski free-skill --provider <id> --skill <skillId> [--service <slug>] [--input '<json>']`. */
+const REUSE = "put uploadedInput in --input instead of --file";
+
+/**
+ * After a file was uploaded, an error says what was uploaded and the input
+ * that reuses it, so a retry need not upload the same file again.
+ */
+function withUploads(error: unknown, uploads: UploadSummary[], uploadedInput: Record<string, unknown>): unknown {
+  if (!(error instanceof CliError) || uploads.length === 0) return error;
+  // Uploads whose inputs could not be merged are listed one by one instead (uploadedInputs).
+  const perField = Array.isArray(error.details.uploadedInputs);
+  return new CliError({
+    code: error.code,
+    message: error.message,
+    remediation: perField
+      ? `${error.remediation} Already uploaded: uploads, with each one's input in uploadedInputs. To retry with one ` +
+        "of them without uploading it again, put its input in --input instead of its --file."
+      : `${error.remediation} Already uploaded: uploads. To retry without uploading again, ${REUSE}.`,
+    details: { ...error.details, uploads, ...(perField ? {} : { uploadedInput }) },
+    exitCode: error.exitCode,
+  });
+}
+
+/** `daski free-skill --provider <id> --skill <skillId> [--service <slug>] [--input '<json>'] [--file <field>=<path>]…`. */
 export async function runFreeSkill(options: FreeSkillOptions): Promise<Record<string, unknown>> {
   if (!PROVIDER_ID.test(options.providerAgentId)) {
     throw new CliError({ code: "DASKI_PROVIDER_ID_INVALID", message: `"${options.providerAgentId}" is not a provider agent id.`,
@@ -308,10 +348,19 @@ export async function runFreeSkill(options: FreeSkillOptions): Promise<Record<st
     throw new CliError({ code: "DASKI_FREE_SKILL_ID_INVALID", message: `"${options.skillId}" is not a skill id.`,
       remediation: "Pass the skill's id as the service lists it in freeSkills, e.g. --skill get-pricing." });
   }
+  // Each file is read before anything is fetched: readable, within 100 MB, and typed by its bytes.
+  const given = options.input ?? {};
+  const input = { ...given };
+  const localFiles = parseFileArguments(options.files ?? []).map((file) => {
+    refuseInputConflict(file, input);
+    return inspectFile(file);
+  });
   const fetchImpl = options.fetch ?? fetch;
   const { profile, profileName } = loadConfig(options.profile);
   const services = await new ServiceDirectory(profile.gatewayUrl, fetchImpl).forProvider(options.providerAgentId);
   const target = selectFreeSkill(services, options.providerAgentId, options.skillId, options.service);
+  // Then checked against the skill's declaration, before the provider is called.
+  const checked = checkFiles(localFiles, target.fileInputs, input, options.skillId);
   const endpoint = await a2aEndpoint(target.service, fetchImpl);
   if (options.output !== undefined) {
     // Fail before calling, not after.
@@ -321,9 +370,75 @@ export async function runFreeSkill(options: FreeSkillOptions): Promise<Record<st
     }
   }
 
-  const sent = freeSkillRequest(options.skillId, options.input ?? {});
+  const uploads: UploadSummary[] = [];
+  const uploadedInput: Record<string, unknown> = {};
+  const returnedBy: Record<string, string> = {};
+  const uploadedInputs: { field: string; input: Record<string, unknown> }[] = [];
+  try {
+    const fileFields = target.fileInputs.map((item) => item.field);
+    for (const { file, declaration } of checked) {
+      // The card's origin is the endpoint's; a file goes nowhere else.
+      if (new URL(declaration.uploadUrl).origin !== new URL(endpoint).origin) {
+        throw new CliError({
+          code: "DASKI_FILE_INPUT_NOT_DECLARED",
+          message: `The ${file.field} upload address is not on the skill's endpoint origin ${new URL(endpoint).origin}.`,
+          remediation: "The skill was not called. Give the file's HTTPS link in --input instead.",
+          details: { field: file.field },
+        });
+      }
+      const upload = await uploadFile(file, declaration, fileFields, fetchImpl);
+      uploads.push(upload.summary);
+      uploadedInputs.push({ field: file.field, input: upload.input });
+      const keys = Object.keys(upload.input);
+      // Two uploads that return the same key cannot both be merged; each one's reference is reported.
+      const twice = keys.filter((key) => Object.hasOwn(uploadedInput, key));
+      if (twice.length > 0) {
+        const earlier = [...new Set(twice.map((key) => returnedBy[key]!))].join(", ");
+        throw new CliError({
+          code: "DASKI_FILE_INPUT_CONFLICT",
+          message: `The uploads for ${earlier} and ${file.field} both returned ${twice.join(", ")}.`,
+          remediation: `The skill was not called: the input can hold only one ${twice.join(", ")}. Attach one of these files at a time.`,
+          details: { field: file.field, fields: twice, uploadedInputs },
+        });
+      }
+      Object.assign(uploadedInput, upload.input);
+      for (const key of keys) returnedBy[key] = file.field;
+      const inInput = keys.filter((key) => Object.hasOwn(given, key));
+      if (inInput.length > 0) {
+        throw new CliError({
+          code: "DASKI_FILE_INPUT_CONFLICT",
+          message: `The upload for ${file.field} returned ${inInput.join(", ")}, which --input also sets.`,
+          remediation: `The skill was not called. Leave ${inInput.join(", ")} out of --input when attaching a file to ${file.field}.`,
+          details: { field: file.field, fields: inInput },
+        });
+      }
+      Object.assign(input, upload.input);
+    }
+    return await callSkill({ options, target, endpoint, profileName, fetchImpl }, input, uploads, uploadedInput);
+  } catch (error) {
+    throw withUploads(error, uploads, uploadedInput);
+  }
+}
+
+interface SkillCall {
+  options: FreeSkillOptions;
+  target: FreeSkillTarget;
+  endpoint: string;
+  profileName: string;
+  fetchImpl: Fetch;
+}
+
+/** Sends the skill its input and reads the task, polling while the provider works. */
+async function callSkill(
+  { options, target, endpoint, profileName, fetchImpl }: SkillCall,
+  input: Record<string, unknown>,
+  uploads: UploadSummary[],
+  uploadedInput: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const uploaded = uploads.length > 0;
+  const sent = freeSkillRequest(options.skillId, input);
   const answer = await rpc(endpoint, sent, fetchImpl);
-  if (answer.error !== undefined) throw refusal(endpoint, options.skillId, answer.error, target.documentationUrl);
+  if (answer.error !== undefined) throw refusal(endpoint, options.skillId, answer.error, target, uploaded);
   if (!isRecord(answer.result)) {
     throw new CliError({ code: "DASKI_FREE_SKILL_UNREADABLE", message: `${endpoint} answered without a task.`,
       remediation: "Retry in a moment. A free skill creates nothing, so retrying is safe.", details: { endpoint } });
@@ -335,7 +450,7 @@ export async function runFreeSkill(options: FreeSkillOptions): Promise<Record<st
     await new Promise((done) => setTimeout(done, options.pollMs ?? POLL_MS));
     const polled = await rpc(endpoint, { jsonrpc: "2.0", id: randomUUID(), method: "GetTask",
       params: { id: task.id, taskAccessToken: token } }, fetchImpl);
-    if (polled.error !== undefined) throw refusal(endpoint, options.skillId, polled.error, target.documentationUrl);
+    if (polled.error !== undefined) throw refusal(endpoint, options.skillId, polled.error, target, uploaded);
     if (!isRecord(polled.result)) break;
     task = polled.result;
   }
@@ -364,10 +479,13 @@ export async function runFreeSkill(options: FreeSkillOptions): Promise<Record<st
     endpoint,
     taskId: typeof task.id === "string" ? task.id : null,
     state,
+    ...(uploaded ? { uploads, uploadedInput } : {}),
     ...(providerMessage ? { providerMessage } : {}),
   };
   if (!TERMINAL.has(state)) {
-    return { ...summary, result, next: "The provider is still working on it. Run the same command again later; a free skill creates nothing." };
+    return { ...summary, result, next: uploaded
+      ? `The provider is still working on it. Run the command again later and ${REUSE}, so the file is not uploaded again.`
+      : "The provider is still working on it. Run the same command again later; a free skill creates nothing." };
   }
   if (options.output !== undefined) {
     const path = resolve(options.output);

@@ -3,7 +3,18 @@
 Notable changes to `@daski/pay` and `@daski/x402-scheme`. The two packages
 share a version.
 
-## 0.5.18 — unreleased
+## 0.5.19 — unreleased
+
+### @daski/pay
+
+- **`daski free-skill … --file <field>=<path>`: attach a local file to a free skill instead of hosting it.** A free skill can declare an input field that takes a link to a file, such as a merchandise preview's `logoUrl`, as a file input: `freeSkills[].fileInputs` in the gateway's public service registry, with the field, the accepted `mediaTypes`, `maxBytes` and the provider's `uploadUrl`. The CLI reads a declaration by the gateway's rules, only when every part of it is valid: 1 to 4 entries, each exactly `field`, `mediaTypes`, `maxBytes` and `uploadUrl`, with distinct fields; lowercase RFC 6838 media types without parameters or wildcards; a whole number of bytes up to 100 MB; an https `uploadUrl` of at most 2,048 characters on the agent card's own origin, without credentials, control characters or any `#`, read in its normalized form. A malformed one is left out whole and the skill is still listed. Before the gateway is read, the CLI refuses a file that is not a readable, non-empty regular file of at most 100 MB, and a field `--input` also sets. After reading the declaration and before calling the provider, it refuses, in this order, a field the skill does not declare, a file over `maxBytes`, and a file whose bytes are not a type the field takes. The type comes from the bytes (PNG and JPEG signatures, the start of an SVG's text), never the file name. It then posts the bytes alone to `uploadUrl` with `Content-Type` and `Content-Length`; a redirect answer is reported, never followed. It merges the `input` the provider returns (for a logo, `logoId`) into the skill input in place of the field. It refuses a returned input that is not a small object of plain values, names a file field, sets a field `--input` sets, or repeats a key another upload returned. The output adds `uploads`, one `{field, mediaType, bytes, sha256}` per file, and `uploadedInput`, the merged references; to run the skill again with the same file, put `uploadedInput` in `--input` instead of `--file`. An error after an upload carries both; when two uploads returned the same key, `uploadedInputs` lists each upload's input by field instead, so neither reference is lost. Errors name a file by its field, never its local path. New error codes: `DASKI_FILE_UNREADABLE`, `DASKI_FILE_INPUT_NOT_DECLARED` (which says to give an https link in `--input` instead), `DASKI_FILE_INPUT_CONFLICT`, `DASKI_FILE_TOO_LARGE` (also the provider's 413), `DASKI_FILE_TYPE_UNRECOGNIZED`, `DASKI_FILE_TYPE_NOT_ACCEPTED` (also the provider's 415), `DASKI_FILE_INVALID` (400), `DASKI_FILE_INPUT_NOT_FOUND` (404), `DASKI_FILE_UPLOAD_RATE_LIMITED` (429), `DASKI_FILE_UPLOAD_FAILED` (5xx, retryable), `DASKI_FILE_UPLOAD_REFUSED` (other 4xx), `DASKI_FILE_UPLOAD_REDIRECTED` (not retryable), `DASKI_FILE_UPLOAD_INTERRUPTED` (the connection closed mid-send: the provider may have refused the upload early, for example for a rate limit, so wait before retrying), `DASKI_FILE_UPLOAD_UNREACHABLE` and `DASKI_FILE_UPLOAD_UNREADABLE`. The provider's code and message are kept as data, and 429 and 5xx answers carry `retryAfterSeconds` from `Retry-After`. `--file` repeats for different fields. Seen on 2026-11-30: an agent holding a generated logo and no link to it could not get a merchandise preview.
+- **A flag named like a built-in JavaScript property is an unknown flag.** `--constructor`, `--toString`, `--__proto__` and the like are refused with `DASKI_UNKNOWN_FLAG` on every command, including `--__proto__`, which earlier releases ignored.
+
+### @daski/x402-scheme
+
+- Version moves with @daski/pay; no change.
+
+## 0.5.18 — npm `latest` and `next` (2026-11-27)
 
 ### @daski/pay
 

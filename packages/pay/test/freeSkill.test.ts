@@ -4,16 +4,22 @@
  * `A2A-Version: 1.0`, the input as a data part and the skill id in the Daski
  * extension's metadata. The service and its endpoint are resolved through
  * the gateway's public service registry and the service's agent card.
+ *
+ * `--file <field>=<path>` attaches a local file to a field the skill declares
+ * in `freeSkills[].fileInputs`: checked locally, uploaded to the declared
+ * address, and the returned input merged before the skill is called.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CliError } from "../src/cli/errors.js";
 import { DEFAULT_CONFIG } from "../src/config.js";
+import { retryAfterSeconds, sniffMediaType, uploadTimeoutMs } from "../src/commands/fileUpload.js";
 import { DASKI_A2A_EXTENSION, runFreeSkill, selectFreeSkill } from "../src/commands/freeSkill.js";
-import type { PublicService } from "../src/gateway/services.js";
+import { parseFileInputs, ServiceDirectory, type PublicService } from "../src/gateway/services.js";
 
 const code = (wanted: string) => (error: unknown): boolean => error instanceof CliError && error.code === wanted;
 const GATEWAY = DEFAULT_CONFIG.profiles.sandbox!.gatewayUrl;
@@ -34,6 +40,12 @@ const registry = { services: [
     { skillId: "change-password", contract: { paymentRequired: false, requiresAssetOwnership: true, assetType: "mailbox" } },
   ] }),
   service("hosted-elsewhere", { providerAgentId: "10763" }),
+  service("logo-merchandise", { freeSkills: [{ skillId: "preview-merchandise", name: "Preview Merchandise", description: "Mockups",
+    documentationUrl: null, fileInputs: [{ field: "logoUrl", mediaTypes: ["image/png", "image/jpeg", "image/svg+xml"], maxBytes: 20_971_520,
+      uploadUrl: `${ORIGIN}/files/logo-merchandise/preview-merchandise/logoUrl` }] }] }),
+  service("print-studio", { freeSkills: [{ skillId: "preview-print", name: "Preview Print", description: "Front and back",
+    documentationUrl: null, fileInputs: ["frontUrl", "backUrl"].map((field) => ({ field, mediaTypes: ["image/png"], maxBytes: 1_048_576,
+      uploadUrl: `${ORIGIN}/files/print-studio/preview-print/${field}` })) }] }),
 ] };
 const card = (slug: string) => ({ name: slug, supportedInterfaces: [{ url: `${ORIGIN}/a2a/${slug}`, protocolBinding: "JSONRPC", protocolVersion: "1.0" }] });
 const task = (state: string, data: unknown, id = "task-1") => ({
@@ -44,16 +56,26 @@ const task = (state: string, data: unknown, id = "task-1") => ({
   ],
 });
 
-interface Sent { url: string; method: string; headers: Record<string, string>; body: Record<string, unknown> | undefined; redirect: string | undefined }
+interface Sent {
+  url: string; method: string; headers: Record<string, string>; body: Record<string, unknown> | undefined; redirect: string | undefined;
+  bytes?: Buffer;
+}
 
-function fakeFetch(answers: (body: Record<string, unknown>) => unknown, cards: Record<string, unknown> = {}) {
+type UploadHandler = (bytes: Buffer, headers: Record<string, string>, url: string) => Response;
+
+function fakeFetch(answers: (body: Record<string, unknown>) => unknown, cards: Record<string, unknown> = {}, upload?: UploadHandler) {
   const sent: Sent[] = [];
   const impl = (async (input: string | URL, init?: RequestInit) => {
     const url = String(input);
     const headers = Object.fromEntries(Object.entries((init?.headers ?? {}) as Record<string, string>));
     const body = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : undefined;
-    sent.push({ url, method: init?.method ?? "GET", headers, body, redirect: init?.redirect });
+    const bytes = init?.body instanceof Uint8Array ? Buffer.from(init.body) : undefined;
+    sent.push({ url, method: init?.method ?? "GET", headers, body, redirect: init?.redirect, ...(bytes ? { bytes } : {}) });
     const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
+    if (url.startsWith(`${ORIGIN}/files/`)) {
+      if (!upload) throw new Error("no upload expected");
+      return upload(bytes!, headers, url);
+    }
     if (url.startsWith(`${GATEWAY}/public/v3/services?providerAgentId=`)) {
       const provider = new URL(url).searchParams.get("providerAgentId");
       return json({ services: registry.services.filter((item) => item.providerAgentId === provider) });
@@ -206,4 +228,403 @@ test("ids are checked before anything is fetched", async () => {
   const services = registry.services.slice(0, 2).map((item) => ({ ...item, serviceId: item.serviceId, slug: item.service.slug,
     skills: [], ownerActions: [], freeSkills: item.freeSkills })) as unknown as PublicService[];
   assert.equal(selectFreeSkill(services, "8327", "get-pricing").service.slug, "server-hosting");
+});
+
+// ---- --file: file inputs ----
+
+const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(56, 7)]);
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(60, 3)]);
+const SVG = Buffer.from('﻿<?xml version="1.0"?>\n<!-- Daski -->\n<!DOCTYPE svg>\n<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>\n');
+const UPLOAD_URL = `${ORIGIN}/files/logo-merchandise/preview-merchandise/logoUrl`;
+const LOGO_ID = "lgo_0123456789abcdef01234567";
+const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+const created = (input: unknown, file?: unknown) => (bytes: Buffer, headers: Record<string, string>) =>
+  new Response(JSON.stringify({ input, file: file ?? { mediaType: headers["content-type"], bytes: bytes.length, sha256: sha256(bytes) },
+    details: { logo: { format: "png", width: 2400, height: 842, vector: false, notes: [] } } }),
+  { status: 201, headers: { "content-type": "application/json" } });
+const refusedWith = (status: number, code: string, message: string, headers: Record<string, string> = {}) => () =>
+  new Response(JSON.stringify({ error: { code, message } }), { status, headers: { "content-type": "application/json", ...headers } });
+const preview = (body: Record<string, unknown>) =>
+  ({ jsonrpc: "2.0", id: body.id, result: task("TASK_STATE_COMPLETED", { logoId: LOGO_ID, previews: [] }) });
+
+async function withFiles(run: (write: (name: string, bytes: Buffer) => string) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "daski-free-skill-files-"));
+  try {
+    await withHome(() => run((name, bytes) => { const path = join(dir, name); writeFileSync(path, bytes); return path; }));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const merch = { json: true, providerAgentId: "8327", skillId: "preview-merchandise" } as const;
+const noFetch = (async () => { throw new Error("nothing may be fetched"); }) as unknown as typeof fetch;
+
+test("--file uploads the file to the declared address, merges the returned logoId and calls the skill", async () => {
+  await withFiles(async (write) => {
+    const path = write("logo.png", PNG);
+    const { impl, sent } = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+    const selections = [{ product: "mug", colors: ["white"] }];
+    const printed = await runFreeSkill({ ...merch, input: { selections }, files: [`logoUrl=${path}`], fetch: impl });
+
+    assert.deepEqual(sent.map((item) => `${item.method} ${item.url.replace(/\?.*$/, "")}`), [
+      `GET ${GATEWAY}/public/v3/services`, `GET ${ORIGIN}/agent-cards/logo-merchandise.json`,
+      `POST ${UPLOAD_URL}`, `POST ${ORIGIN}/a2a/logo-merchandise`,
+    ], "registry, card, the upload, then the skill");
+    const upload = sent[2]!;
+    assert.deepEqual(upload.bytes, PNG, "the file's bytes and nothing else");
+    assert.equal(upload.headers["content-type"], "image/png");
+    assert.equal(upload.headers["content-length"], String(PNG.length));
+    assert.equal(upload.redirect, "manual", "an upload never follows a redirect: it sees the redirect and reports it");
+    const message = (sent[3]!.body!.params as { message: { parts: { data: Record<string, unknown> }[] } }).message;
+    assert.deepEqual(message.parts[0]!.data, { selections, logoId: LOGO_ID }, "the returned input takes logoUrl's place");
+
+    assert.deepEqual(printed.uploads, [{ field: "logoUrl", mediaType: "image/png", bytes: PNG.length, sha256: sha256(PNG) }]);
+    assert.deepEqual(printed.uploadedInput, { logoId: LOGO_ID }, "the reference, to reuse without uploading again");
+    assert.deepEqual(printed.result, { logoId: LOGO_ID, previews: [] });
+    assert.ok(!JSON.stringify(printed).includes(path), "the JSON output names no local path");
+  });
+});
+
+test("an SVG and a JPEG are typed by their content, not their name", async () => {
+  assert.equal(sniffMediaType(SVG), "image/svg+xml");
+  assert.equal(sniffMediaType(JPEG), "image/jpeg");
+  assert.equal(sniffMediaType(PNG), "image/png");
+  assert.equal(sniffMediaType(Buffer.from("<html><svg></svg></html>")), null);
+  assert.equal(sniffMediaType(Buffer.from("GIF89a....")), null);
+  await withFiles(async (write) => {
+    const path = write("logo.png", SVG);
+    const { impl, sent } = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+    const printed = await runFreeSkill({ ...merch, files: [`logoUrl=${path}`], fetch: impl });
+    assert.equal(sent.find((item) => item.url === UPLOAD_URL)!.headers["content-type"], "image/svg+xml");
+    assert.equal((printed.uploads as { mediaType: string }[])[0]!.mediaType, "image/svg+xml");
+  });
+});
+
+test("a file the CLI cannot type, or one the field does not take, is refused before it is sent", async () => {
+  await withFiles(async (write) => {
+    // Not PNG, JPEG or SVG by content, whatever its name: refused once the declaration is read, before the provider is called.
+    const text = write("logo.png", Buffer.from("not an image"));
+    const untyped = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+    await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${text}`], fetch: untyped.impl }), code("DASKI_FILE_TYPE_UNRECOGNIZED"));
+    assert.equal(untyped.sent.length, 1, "only the registry was read");
+    // The declaration is checked first: an undeclared field says so, whatever the file is.
+    await assert.rejects(runFreeSkill({ ...merch, files: [`artworkUrl=${text}`], fetch: untyped.impl }),
+      code("DASKI_FILE_INPUT_NOT_DECLARED"));
+
+    // Before anything is fetched: a file that is missing, empty, not a regular file, or over 100 MB.
+    const empty = write("empty.png", Buffer.alloc(0));
+    await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${empty}`], fetch: noFetch }), code("DASKI_FILE_UNREADABLE"));
+    await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${join(tmpdir(), "daski-no-such-file.png")}`], fetch: noFetch }),
+      code("DASKI_FILE_UNREADABLE"));
+    const folder = write("folder.png", Buffer.alloc(0));
+    rmSync(folder);
+    mkdirSync(folder);
+    await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${folder}`], fetch: noFetch }),
+      (error: unknown) => code("DASKI_FILE_UNREADABLE")(error) && /not a regular file/.test((error as CliError).message));
+    const huge = write("huge.png", PNG);
+    truncateSync(huge, 104_857_601); // Sparse: the size is what is checked, before any byte past the head is read.
+    await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${huge}`], fetch: noFetch }),
+      (error: unknown) => code("DASKI_FILE_TOO_LARGE")(error) && (error as CliError).details.maxFileInputBytes === 104_857_600 &&
+        !("maxBytes" in (error as CliError).details) && /any file input can accept/.test((error as CliError).message) &&
+        !/logoUrl takes/.test((error as CliError).message));
+
+    // A JPEG where the declaration takes only PNG: refused after the registry read, before the provider is called.
+    const merchService = registry.services.find((item) => item.service.slug === "logo-merchandise")!;
+    const declaration = (merchService.freeSkills[0] as unknown as { fileInputs: { mediaTypes: string[]; maxBytes: number }[] }).fileInputs[0]!;
+    const saved = { ...declaration, mediaTypes: [...declaration.mediaTypes] };
+    try {
+      declaration.mediaTypes = ["image/png"];
+      const jpeg = write("logo.jpg", JPEG);
+      const { impl, sent } = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+      await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${jpeg}`], fetch: impl }),
+        (error: unknown) => code("DASKI_FILE_TYPE_NOT_ACCEPTED")(error) && (error as CliError).details.mediaType === "image/jpeg");
+      assert.equal(sent.length, 1, "only the registry was read");
+
+      // Larger than the declared limit: refused from its size, before anything is sent.
+      declaration.mediaTypes = saved.mediaTypes;
+      declaration.maxBytes = 32;
+      const big = write("big.png", PNG);
+      const oversize = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+      await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${big}`], fetch: oversize.impl }),
+        (error: unknown) => code("DASKI_FILE_TOO_LARGE")(error) && (error as CliError).details.maxBytes === 32 &&
+          (error as CliError).details.bytes === PNG.length);
+      assert.equal(oversize.sent.length, 1, "only the registry was read");
+    } finally {
+      Object.assign(declaration, saved);
+    }
+  });
+});
+
+test("a field the skill does not declare, or one --input also sets, is refused with the way to give a link", async () => {
+  await withFiles(async (write) => {
+    const path = write("logo.png", PNG);
+    const { impl, sent } = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+    await assert.rejects(runFreeSkill({ ...merch, files: [`artworkUrl=${path}`], fetch: impl }),
+      (error: unknown) => code("DASKI_FILE_INPUT_NOT_DECLARED")(error) && /takes no file in "artworkUrl"/.test((error as CliError).message) &&
+        /It takes a file in: logoUrl/.test((error as CliError).remediation) && /HTTPS link in --input/.test((error as CliError).remediation));
+    await assert.rejects(runFreeSkill({ json: true, providerAgentId: "8327", skillId: "get-pricing", service: "server-hosting",
+      files: [`logoUrl=${path}`], fetch: impl }),
+    (error: unknown) => code("DASKI_FILE_INPUT_NOT_DECLARED")(error) && /takes no file uploads/.test((error as CliError).remediation) &&
+      /--input '\{"logoUrl":"https:\/\/…"\}'/.test((error as CliError).remediation));
+    assert.equal(sent.some((item) => item.method === "POST"), false, "nothing was uploaded or called");
+
+    await assert.rejects(runFreeSkill({ ...merch, input: { logoUrl: "https://example.com/logo.png" }, files: [`logoUrl=${path}`],
+      fetch: noFetch }), code("DASKI_FILE_INPUT_CONFLICT"));
+    // An upload that returns a field --input already sets is not merged over it.
+    const clash = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+    await assert.rejects(runFreeSkill({ ...merch, input: { logoId: "lgo_ffffffffffffffffffffffff" }, files: [`logoUrl=${path}`],
+      fetch: clash.impl }),
+    (error: unknown) => code("DASKI_FILE_INPUT_CONFLICT")(error) &&
+      JSON.stringify((error as CliError).details.uploadedInput) === JSON.stringify({ logoId: LOGO_ID }));
+    assert.equal(clash.sent.some((item) => item.url.startsWith(`${ORIGIN}/a2a/`)), false, "the skill was not called");
+
+    for (const files of [["logoUrl"], ["=x.png"], ["logo-url=x.png"], ["logoUrl="], [`logoUrl=${path}`, `logoUrl=${path}`]]) {
+      await assert.rejects(runFreeSkill({ ...merch, files, fetch: noFetch }), code("DASKI_FLAG_INVALID"), files.join(" "));
+    }
+  });
+});
+
+test("the provider's 413, 415, 429 and other refusals are reported as its data, and the skill is not called", async () => {
+  await withFiles(async (write) => {
+    const path = write("logo.png", PNG);
+    const cases: [Response | (() => Response), string][] = [
+      [refusedWith(413, "file_too_large", "The file is larger than 20 MB."), "DASKI_FILE_TOO_LARGE"],
+      [refusedWith(415, "media_type_not_accepted", "Send PNG, JPEG or SVG."), "DASKI_FILE_TYPE_NOT_ACCEPTED"],
+      [refusedWith(400, "file_invalid", "The bytes are not an image."), "DASKI_FILE_INVALID"],
+      [refusedWith(404, "file_input_not_found", "No such file input."), "DASKI_FILE_INPUT_NOT_FOUND"],
+      [refusedWith(411, "length_required", "Content-Length is required."), "DASKI_FILE_UPLOAD_REFUSED"],
+      [refusedWith(503, "unavailable", "Try later."), "DASKI_FILE_UPLOAD_FAILED"],
+      [refusedWith(422, "unprocessable", "No."), "DASKI_FILE_UPLOAD_REFUSED"],
+    ];
+    for (const [answer, wanted] of cases) {
+      const { impl, sent } = fakeFetch(preview, {}, answer as UploadHandler);
+      await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${path}`], fetch: impl }), (error: unknown) => {
+        const details = (error as CliError).details;
+        return code(wanted)(error) && typeof details.providerCode === "string" && typeof details.providerMessage === "string" &&
+          !(error as CliError).message.includes(details.providerMessage as string) && /provider-authored data/.test(String(details.note));
+      }, wanted);
+      assert.equal(sent.some((item) => item.url.startsWith(`${ORIGIN}/a2a/`)), false, `${wanted}: the skill was not called`);
+    }
+
+    const limited = fakeFetch(preview, {}, refusedWith(429, "rate_limited", "Too many uploads.", { "retry-after": "120" }));
+    await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${path}`], fetch: limited.impl }),
+      (error: unknown) => code("DASKI_FILE_UPLOAD_RATE_LIMITED")(error) && (error as CliError).details.retryAfterSeconds === 120 &&
+        (error as CliError).details.retryable === true && /Retry in 120 seconds/.test((error as CliError).remediation));
+    // A 5xx's Retry-After is honoured the same way.
+    const busy = fakeFetch(preview, {}, refusedWith(503, "unavailable", "Busy.", { "retry-after": "90" }));
+    await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${path}`], fetch: busy.impl }),
+      (error: unknown) => code("DASKI_FILE_UPLOAD_FAILED")(error) && (error as CliError).details.retryAfterSeconds === 90 &&
+        (error as CliError).details.retryable === true && /Retry in 90 seconds/.test((error as CliError).remediation));
+    assert.equal(retryAfterSeconds("Wed, 02 Dec 2026 10:00:30 GMT", Date.parse("2026-12-02T10:00:00Z")), 30);
+    assert.equal(retryAfterSeconds("soon"), null);
+    assert.equal(retryAfterSeconds("9999999"), null);
+    assert.ok(uploadTimeoutMs(20_971_520) > 30_000);
+  });
+});
+
+test("a 201 without a usable input, or about another file, is not merged", async () => {
+  await withFiles(async (write) => {
+    const path = write("logo.png", PNG);
+    for (const answer of [
+      created({ logoUrl: "https://elsewhere.example/x.png" }),
+      created({ logoId: { nested: true } }),
+      created({}),
+      created(["lgo_1"]),
+      created(Object.fromEntries(Array.from({ length: 9 }, (_, index) => [`k${index}`, "v"]))),
+      created({ __proto__x: "1" }),
+      created({ logoId: LOGO_ID }, { mediaType: "image/png", bytes: PNG.length, sha256: "0".repeat(64) }),
+      () => new Response("x".repeat(70_000), { status: 201 }),
+    ]) {
+      const { impl, sent } = fakeFetch(preview, {}, answer);
+      await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${path}`], fetch: impl }), code("DASKI_FILE_UPLOAD_UNREADABLE"));
+      assert.equal(sent.some((item) => item.url.startsWith(`${ORIGIN}/a2a/`)), false);
+    }
+  });
+});
+
+test("after an upload, a refused skill says what was uploaded and how to reuse it", async () => {
+  await withFiles(async (write) => {
+    const path = write("logo.png", PNG);
+    const { impl } = fakeFetch((body) => ({ jsonrpc: "2.0", id: body.id, error: { code: -32602, message: "selections required" } }),
+      {}, created({ logoId: LOGO_ID }));
+    await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${path}`], fetch: impl }), (error: unknown) => {
+      const details = (error as CliError).details;
+      const { remediation } = error as CliError;
+      return code("DASKI_FREE_SKILL_REFUSED")(error) && JSON.stringify(details.uploadedInput) === JSON.stringify({ logoId: LOGO_ID }) &&
+        (details.uploads as { sha256: string }[])[0]!.sha256 === sha256(PNG) &&
+        /put uploadedInput in --input instead of --file/.test(remediation) && !/use --file/.test(remediation);
+    });
+    // Without a file, the refusal says a file can be attached.
+    await assert.rejects(runFreeSkill({ ...merch, input: { logoUrl: "https://example.com/l.png" }, fetch: impl }),
+      (error: unknown) => code("DASKI_FREE_SKILL_REFUSED")(error) &&
+        /use --file <field>=<path> with logoUrl/.test((error as CliError).remediation));
+
+    // A task still running after an upload says to reuse the reference, not that nothing was created.
+    const slow = fakeFetch((body) => ({ jsonrpc: "2.0", id: body.id, result: task("TASK_STATE_WORKING", {}) }), {}, created({ logoId: LOGO_ID }));
+    const running = await runFreeSkill({ ...merch, files: [`logoUrl=${path}`], fetch: slow.impl, waitSeconds: 0 });
+    assert.equal(running.state, "working");
+    assert.deepEqual(running.uploadedInput, { logoId: LOGO_ID });
+    assert.match(String(running.next), /put uploadedInput in --input instead of --file/);
+    assert.doesNotMatch(String(running.next), /creates nothing/);
+  });
+});
+
+test("a file-input declaration is read only when every part is valid; the skill is listed either way", async () => {
+  const card = `${ORIGIN}/agent-cards/logo-merchandise.json`;
+  const valid = { field: "logoUrl", mediaTypes: ["image/png"], maxBytes: 1024, uploadUrl: `${ORIGIN}/files/m/p/logoUrl` };
+  assert.deepEqual(parseFileInputs([valid], card), [valid]);
+  assert.deepEqual(parseFileInputs([valid, { ...valid, field: "artworkUrl" }], card).map((item) => item.field), ["logoUrl", "artworkUrl"]);
+  for (const [why, declaration, cardUrl] of [
+    ["not a list", valid, card],
+    ["empty", [], card],
+    ["five entries", Array.from({ length: 5 }, (_, index) => ({ ...valid, field: `f${index}` })), card],
+    ["a repeated field", [valid, valid], card],
+    ["a field that is not a name", [{ ...valid, field: "logo-url" }], card],
+    ["a media type with parameters", [{ ...valid, mediaTypes: ["image/svg+xml; charset=utf-8"] }], card],
+    ["an upper-case media type", [{ ...valid, mediaTypes: ["Image/PNG"] }], card],
+    ["no media types", [{ ...valid, mediaTypes: [] }], card],
+    ["17 media types", [{ ...valid, mediaTypes: Array.from({ length: 17 }, (_, index) => `image/x${index}`) }], card],
+    ["a size of zero", [{ ...valid, maxBytes: 0 }], card],
+    ["a size over 100 MB", [{ ...valid, maxBytes: 104_857_601 }], card],
+    ["a fractional size", [{ ...valid, maxBytes: 10.5 }], card],
+    ["plain http", [{ ...valid, uploadUrl: "http://provider.example/files/m/p/logoUrl" }], card],
+    ["another origin", [{ ...valid, uploadUrl: "https://elsewhere.example/files/m/p/logoUrl" }], card],
+    ["another port", [{ ...valid, uploadUrl: "https://provider.example:8443/files/m/p/logoUrl" }], card],
+    ["credentials", [{ ...valid, uploadUrl: "https://user:pw@provider.example/files/m/p/logoUrl" }], card],
+    ["a fragment", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logoUrl#x` }], card],
+    ["an empty fragment", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logoUrl#` }], card],
+    ["a # in the query", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logoUrl?a=1#` }], card],
+    ["a control character", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logo\tUrl` }], card],
+    ["an address over 2,048 characters", [{ ...valid, uploadUrl: `${ORIGIN}/${"a".repeat(2_048)}` }], card],
+    ["a wildcard media type", [{ ...valid, mediaTypes: ["image/*"] }], card],
+    ["an unknown key", [{ ...valid, description: "Logo" }], card],
+    ["a missing key", [{ field: valid.field, mediaTypes: valid.mediaTypes, uploadUrl: valid.uploadUrl }], card],
+    ["one invalid entry among valid ones", [valid, { ...valid, field: "artworkUrl", maxBytes: -1 }], card],
+    ["a card that is not https", [valid], "http://provider.example/agent-cards/m.json"],
+    ["no card", [valid], null],
+  ] as [string, unknown, string | null][]) {
+    assert.deepEqual(parseFileInputs(declaration, cardUrl), [], why);
+  }
+
+  // The address is read in its normalized form, as the gateway publishes it.
+  assert.equal(parseFileInputs([{ ...valid, uploadUrl: "https://Provider.Example:443/files/m/p/logoUrl" }], card)[0]!.uploadUrl,
+    `${ORIGIN}/files/m/p/logoUrl`);
+
+  const malformed = { services: [service("logo-merchandise", { freeSkills: [{ skillId: "preview-merchandise", name: "Preview",
+    fileInputs: [{ ...valid, uploadUrl: "https://elsewhere.example/upload" }] }] })] };
+  const directory = new ServiceDirectory(GATEWAY, (async () => new Response(JSON.stringify(malformed))) as unknown as typeof fetch);
+  const [parsed] = await directory.forProvider("8327");
+  assert.equal(parsed!.freeSkills[0]!.skillId, "preview-merchandise", "the skill is still listed");
+  assert.deepEqual(parsed!.freeSkills[0]!.fileInputs, [], "without its malformed declaration");
+});
+
+test("the gateway's public services vector: an open free skill's declaration is read as published", async () => {
+  // check-sample-photo as the gateway's test/vectors/public-v3-services.json publishes it (gateway 56e1c7d).
+  const photo = { field: "photoUrl", mediaTypes: ["image/jpeg", "image/png"], maxBytes: 10485760,
+    uploadUrl: "https://provider.example/files/lab-analysis/check-sample-photo/photoUrl" };
+  const vector = { services: [{
+    providerAgentId: "41", serviceId: `0x${"ab".repeat(32)}`, agentCardUrl: "https://provider.example/agent-cards/lab-analysis.json",
+    service: { serviceId: `0x${"ab".repeat(32)}`, slug: "lab-analysis", version: "1" }, skills: [], ownerActions: [],
+    freeSkills: [
+      { skillId: "get-pricing", name: "Get Pricing", description: "Current analysis prices. Free; call the provider directly.",
+        documentationUrl: "https://provider.example/skills/get-pricing.md" },
+      { skillId: "check-sample-photo", name: "Check Sample Photo",
+        description: "Check a photo of a sample before you send it. Free; call the provider directly.\nGive an HTTPS link in photoUrl, or upload the file and use the returned input.",
+        documentationUrl: "https://provider.example/skills/check-sample-photo.md", fileInputs: [photo] },
+    ],
+  }] };
+  const directory = new ServiceDirectory(GATEWAY, (async () => new Response(JSON.stringify(vector))) as unknown as typeof fetch);
+  const [parsed] = await directory.forProvider("41");
+  assert.deepEqual(parsed!.freeSkills.map((skill) => [skill.skillId, skill.fileInputs]),
+    [["get-pricing", []], ["check-sample-photo", [photo]]]);
+});
+
+test("a redirect, a connection closed mid-send, a timeout and no connection are told apart", async () => {
+  await withFiles(async (write) => {
+    const path = write("logo.png", PNG);
+    const fail = (cause: Record<string, unknown>, name = "TypeError") => () => {
+      throw Object.assign(new Error("fetch failed"), { name, cause: Object.assign(new Error(String(cause.message ?? "")), cause) });
+    };
+    const cases: [UploadHandler, string, boolean, RegExp][] = [
+      [() => new Response(null, { status: 302, headers: { location: "https://elsewhere.example/upload" } }),
+        "DASKI_FILE_UPLOAD_REDIRECTED", false, /follows no redirect/],
+      [fail({ message: "unexpected redirect" }), "DASKI_FILE_UPLOAD_REDIRECTED", false, /Retrying will not help/],
+      [fail({ code: "EPIPE", message: "write EPIPE" }), "DASKI_FILE_UPLOAD_INTERRUPTED", true, /rate limit.*Wait a few minutes/],
+      [fail({ code: "ECONNRESET", message: "read ECONNRESET" }), "DASKI_FILE_UPLOAD_INTERRUPTED", true, /may not have processed it/],
+      [fail({ code: "UND_ERR_SOCKET", message: "other side closed" }), "DASKI_FILE_UPLOAD_INTERRUPTED", true, /refused the upload/],
+      [fail({ code: "ECONNREFUSED", message: "connect ECONNREFUSED" }), "DASKI_FILE_UPLOAD_UNREACHABLE", true, /Check network access/],
+      [() => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); },
+        "DASKI_FILE_UPLOAD_UNREACHABLE", true, /Check network access/],
+    ];
+    for (const [answer, wanted, retryable, remediation] of cases) {
+      const { impl, sent } = fakeFetch(preview, {}, answer);
+      await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${path}`], fetch: impl }), (error: unknown) =>
+        code(wanted)(error) && (error as CliError).details.retryable === retryable && remediation.test((error as CliError).remediation), wanted);
+      assert.equal(sent.some((item) => item.url.startsWith(`${ORIGIN}/a2a/`)), false, `${wanted}: the skill was not called`);
+      assert.equal(sent.some((item) => item.url.includes("elsewhere.example")), false, "nothing goes to the redirect's target");
+    }
+  });
+});
+
+test("two files for two declared fields are both uploaded and merged; two uploads returning the same key are refused", async () => {
+  await withFiles(async (write) => {
+    const front = write("front.png", PNG);
+    const back = write("back.png", Buffer.concat([PNG, Buffer.from("back")]));
+    const studio = { json: true, providerAgentId: "8327", skillId: "preview-print" } as const;
+    const byField = (bytes: Buffer, headers: Record<string, string>, url: string) =>
+      created(url.endsWith("/frontUrl") ? { frontId: "art_front" } : { backId: "art_back" })(bytes, headers);
+    const { impl, sent } = fakeFetch((body) => ({ jsonrpc: "2.0", id: body.id, result: task("TASK_STATE_COMPLETED", { ok: true }) }), {}, byField);
+    const printed = await runFreeSkill({ ...studio, input: { size: "A4" }, files: [`frontUrl=${front}`, `backUrl=${back}`], fetch: impl });
+    assert.deepEqual(sent.filter((item) => item.url.includes("/files/")).map((item) => item.url.split("/").pop()), ["frontUrl", "backUrl"]);
+    const data = (sent.at(-1)!.body!.params as { message: { parts: { data: unknown }[] } }).message.parts[0]!.data;
+    assert.deepEqual(data, { size: "A4", frontId: "art_front", backId: "art_back" });
+    assert.deepEqual((printed.uploads as { field: string }[]).map((item) => item.field), ["frontUrl", "backUrl"]);
+    assert.deepEqual(printed.uploadedInput, { frontId: "art_front", backId: "art_back" });
+
+    const same = fakeFetch(preview, {}, (bytes, headers, url) => created({ artId: url.endsWith("/frontUrl") ? "art_1" : "art_2" })(bytes, headers));
+    await assert.rejects(runFreeSkill({ ...studio, files: [`frontUrl=${front}`, `backUrl=${back}`], fetch: same.impl }), (error: unknown) => {
+      const { message, remediation, details } = error as CliError;
+      // Neither stored reference is lost: each upload's input, by field.
+      return code("DASKI_FILE_INPUT_CONFLICT")(error) && message === "The uploads for frontUrl and backUrl both returned artId." &&
+        !/--input/.test(message) && /one of these files at a time/.test(remediation) && /uploadedInputs/.test(remediation) &&
+        JSON.stringify(details.uploadedInputs) === JSON.stringify([
+          { field: "frontUrl", input: { artId: "art_1" } }, { field: "backUrl", input: { artId: "art_2" } }]) &&
+        !("uploadedInput" in details) && (details.uploads as unknown[]).length === 2;
+    });
+    assert.equal(same.sent.some((item) => item.url.startsWith(`${ORIGIN}/a2a/`)), false, "the skill was not called");
+  });
+});
+
+test("no error names the local file's path: a file is named by its field", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "daski-alice-acme-"));
+  try {
+    await withHome(async () => {
+      const at = (name: string, bytes?: Buffer) => { const path = join(dir, name); if (bytes) writeFileSync(path, bytes); return path; };
+      const png = at("acme-logo.png", PNG);
+      const runs: [string, Parameters<typeof runFreeSkill>[0]][] = [
+        ["missing", { ...merch, files: [`logoUrl=${at("acme-missing.png")}`], fetch: noFetch }],
+        ["empty", { ...merch, files: [`logoUrl=${at("acme-empty.png", Buffer.alloc(0))}`], fetch: noFetch }],
+        ["folder", { ...merch, files: [`logoUrl=${dir}`], fetch: noFetch }],
+        ["untyped", { ...merch, files: [`logoUrl=${at("acme-notes.png", Buffer.from("notes"))}`], fetch: fakeFetch(preview).impl }],
+        ["undeclared", { ...merch, files: [`artworkUrl=${png}`], fetch: fakeFetch(preview).impl }],
+        ["conflict", { ...merch, input: { logoUrl: "https://example.com/l.png" }, files: [`logoUrl=${png}`], fetch: noFetch }],
+        ["413", { ...merch, files: [`logoUrl=${png}`], fetch: fakeFetch(preview, {}, refusedWith(413, "file_too_large", "Too big.")).impl }],
+        ["400", { ...merch, files: [`logoUrl=${png}`], fetch: fakeFetch(preview, {}, refusedWith(400, "file_invalid", "Bad.")).impl }],
+        ["skill refused", { ...merch, files: [`logoUrl=${png}`], fetch: fakeFetch((body) => ({ jsonrpc: "2.0", id: body.id,
+          error: { code: -32602, message: "no" } }), {}, created({ logoId: LOGO_ID })).impl }],
+      ];
+      const huge = at("acme-huge.png", PNG);
+      truncateSync(huge, 104_857_601);
+      runs.push(["over 100 MB", { ...merch, files: [`logoUrl=${huge}`], fetch: noFetch }]);
+      for (const [why, options] of runs) {
+        const error = await runFreeSkill(options).then(() => undefined, (failure: unknown) => failure);
+        assert.ok(error instanceof CliError, why);
+        const shown = JSON.stringify(error.toJSON());
+        assert.ok(!shown.includes(dir) && !shown.includes("acme") && !shown.includes(tmpdir()), `${why}: ${shown}`);
+        if (why !== "skill refused") assert.match(`${error.message} ${error.remediation}`, /logoUrl|artworkUrl/, why);
+      }
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
