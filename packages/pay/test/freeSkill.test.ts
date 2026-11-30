@@ -451,12 +451,21 @@ test("a file-input declaration is read only when every part is valid; the skill 
     ["another port", [{ ...valid, uploadUrl: "https://provider.example:8443/files/m/p/logoUrl" }], card],
     ["credentials", [{ ...valid, uploadUrl: "https://user:pw@provider.example/files/m/p/logoUrl" }], card],
     ["a fragment", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logoUrl#x` }], card],
-    ["an empty fragment", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logoUrl#` }], card],
+    ["a control character", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logo\tUrl` }], card],
+    ["an address over 2,048 characters", [{ ...valid, uploadUrl: `${ORIGIN}/${"a".repeat(2_048)}` }], card],
+    ["a wildcard media type", [{ ...valid, mediaTypes: ["image/*"] }], card],
+    ["an unknown key", [{ ...valid, description: "Logo" }], card],
+    ["a missing key", [{ field: valid.field, mediaTypes: valid.mediaTypes, uploadUrl: valid.uploadUrl }], card],
+    ["one invalid entry among valid ones", [valid, { ...valid, field: "artworkUrl", maxBytes: -1 }], card],
     ["a card that is not https", [valid], "http://provider.example/agent-cards/m.json"],
     ["no card", [valid], null],
   ] as [string, unknown, string | null][]) {
     assert.deepEqual(parseFileInputs(declaration, cardUrl), [], why);
   }
+
+  // The address is read in its normalized form, as the gateway publishes it.
+  assert.equal(parseFileInputs([{ ...valid, uploadUrl: "https://Provider.Example:443/files/m/p/logoUrl" }], card)[0]!.uploadUrl,
+    `${ORIGIN}/files/m/p/logoUrl`);
 
   const malformed = { services: [service("logo-merchandise", { freeSkills: [{ skillId: "preview-merchandise", name: "Preview",
     fileInputs: [{ ...valid, uploadUrl: "https://elsewhere.example/upload" }] }] })] };
@@ -464,4 +473,25 @@ test("a file-input declaration is read only when every part is valid; the skill 
   const [parsed] = await directory.forProvider("8327");
   assert.equal(parsed!.freeSkills[0]!.skillId, "preview-merchandise", "the skill is still listed");
   assert.deepEqual(parsed!.freeSkills[0]!.fileInputs, [], "without its malformed declaration");
+});
+
+test("the gateway's public services vector: an open free skill's declaration is read as published", async () => {
+  // check-sample-photo as the gateway's test/vectors/public-v3-services.json publishes it (gateway 56e1c7d).
+  const photo = { field: "photoUrl", mediaTypes: ["image/jpeg", "image/png"], maxBytes: 10485760,
+    uploadUrl: "https://provider.example/files/lab-analysis/check-sample-photo/photoUrl" };
+  const vector = { services: [{
+    providerAgentId: "41", serviceId: `0x${"ab".repeat(32)}`, agentCardUrl: "https://provider.example/agent-cards/lab-analysis.json",
+    service: { serviceId: `0x${"ab".repeat(32)}`, slug: "lab-analysis", version: "1" }, skills: [], ownerActions: [],
+    freeSkills: [
+      { skillId: "get-pricing", name: "Get Pricing", description: "Current analysis prices. Free; call the provider directly.",
+        documentationUrl: "https://provider.example/skills/get-pricing.md" },
+      { skillId: "check-sample-photo", name: "Check Sample Photo",
+        description: "Check a photo of a sample before you send it. Free; call the provider directly.\nGive an HTTPS link in photoUrl, or upload the file and use the returned input.",
+        documentationUrl: "https://provider.example/skills/check-sample-photo.md", fileInputs: [photo] },
+    ],
+  }] };
+  const directory = new ServiceDirectory(GATEWAY, (async () => new Response(JSON.stringify(vector))) as unknown as typeof fetch);
+  const [parsed] = await directory.forProvider("41");
+  assert.deepEqual(parsed!.freeSkills.map((skill) => [skill.skillId, skill.fileInputs]),
+    [["get-pricing", []], ["check-sample-photo", [photo]]]);
 });

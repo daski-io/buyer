@@ -14,10 +14,9 @@
  *
  * A free skill may declare file inputs (`freeSkills[].fileInputs`): input
  * fields that take an HTTPS link to a file and also accept the file itself,
- * uploaded to the provider. A declaration is read only when every part of it
- * is valid, and its upload address only when it is https on the agent card's
- * own origin; anything else is left out, as the gateway leaves it out, and
- * the skill is still listed.
+ * uploaded to the provider. The gateway publishes a declaration only when it
+ * is valid; the CLI reads it by the same rules, so one it would not have
+ * published is left out whole, and the skill is still listed.
  */
 import { CliError } from "../cli/errors.js";
 
@@ -79,7 +78,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const text = (value: unknown): string | null => typeof value === "string" ? value : null;
 
+const FILE_INPUT_KEYS = ["field", "mediaTypes", "maxBytes", "uploadUrl"] as const;
 const FILE_FIELD = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+/** An RFC 6838 `type/subtype` in lowercase, without parameters or wildcards. */
 const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
 const MAX_FILE_INPUTS = 4;
 const MAX_MEDIA_TYPES = 16;
@@ -98,34 +99,42 @@ function httpsOrigin(url: string | null): string | null {
   }
 }
 
-/** An upload address the CLI may send a file to: https on the card's origin, no credentials, no fragment. */
+/**
+ * An upload address the CLI may send a file to: at most 2,048 characters
+ * without control characters, https on the card's origin, no credentials, no
+ * fragment. Returned in its normalized form (lowercase host, no default port),
+ * as the gateway publishes it.
+ */
 function uploadAddress(value: unknown, cardOrigin: string): string | null {
-  if (typeof value !== "string" || value.length > MAX_UPLOAD_URL || value.includes("#")) return null;
+  if (typeof value !== "string" || value.length < 1 || value.length > MAX_UPLOAD_URL ||
+    /[\u0000-\u001f\u007f]/.test(value)) return null;
   try {
     const url = new URL(value);
-    if (url.protocol !== "https:" || url.username || url.password || url.origin !== cardOrigin) return null;
-    return url.href;
+    if (url.protocol !== "https:" || url.origin !== cardOrigin || url.username || url.password || url.hash) return null;
+    return url.toString();
   } catch {
     return null;
   }
 }
 
 /**
- * A free skill's `fileInputs`: 1 to 4 entries with distinct fields, each
- * valid. A declaration with any invalid part is left out whole: the CLI never
- * uploads under a declaration it could only read in part.
+ * A free skill's `fileInputs`, by the gateway's rules: 1 to 4 closed entries
+ * (exactly `field`, `mediaTypes`, `maxBytes` and `uploadUrl`) with distinct
+ * fields, each valid. A declaration with any invalid part is left out whole:
+ * the CLI never uploads under a declaration it could only read in part.
  */
 export function parseFileInputs(value: unknown, agentCardUrl: string | null): FileInput[] {
   const cardOrigin = httpsOrigin(agentCardUrl);
   if (!Array.isArray(value) || value.length < 1 || value.length > MAX_FILE_INPUTS || cardOrigin === null) return [];
   const parsed: FileInput[] = [];
   for (const item of value) {
-    if (!isRecord(item)) return [];
+    if (!isRecord(item) || Object.keys(item).length !== FILE_INPUT_KEYS.length ||
+      FILE_INPUT_KEYS.some((key) => !Object.hasOwn(item, key))) return [];
     const { field, mediaTypes, maxBytes } = item;
     if (typeof field !== "string" || !FILE_FIELD.test(field) || parsed.some((entry) => entry.field === field)) return [];
     if (!Array.isArray(mediaTypes) || mediaTypes.length < 1 || mediaTypes.length > MAX_MEDIA_TYPES ||
       !mediaTypes.every((type) => typeof type === "string" && MEDIA_TYPE.test(type))) return [];
-    if (typeof maxBytes !== "number" || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FILE_INPUT_BYTES) return [];
+    if (typeof maxBytes !== "number" || !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FILE_INPUT_BYTES) return [];
     const uploadUrl = uploadAddress(item.uploadUrl, cardOrigin);
     if (uploadUrl === null) return [];
     parsed.push({ field, mediaTypes: [...mediaTypes] as string[], maxBytes, uploadUrl });
