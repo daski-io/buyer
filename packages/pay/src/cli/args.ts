@@ -18,8 +18,10 @@ export interface ParsedArgs {
 
 export function parseArgs(argv: string[]): ParsedArgs {
   const command: string[] = [];
-  const flags: Record<string, string | boolean> = {};
-  const lists: Record<string, (string | boolean)[]> = {};
+  // Without a prototype, so a flag named like a built-in property (--constructor,
+  // --toString, --__proto__) is an ordinary unknown flag, never an inherited one.
+  const flags = Object.create(null) as Record<string, string | boolean>;
+  const lists = Object.create(null) as Record<string, (string | boolean)[]>;
   const set = (key: string, value: string | boolean) => {
     flags[key] = value;
     (lists[key] ??= []).push(value);

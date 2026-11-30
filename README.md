@@ -109,9 +109,30 @@ daski free-skill --provider <id> --skill preview-merchandise \
   --input '{"selections": [...]}' --file logoUrl=./logo.png --json
 ```
 
-The CLI checks the file before sending anything: the field must be declared, `--input` must not also set it, its size must be within the declaration's `maxBytes`, and its type, read from its bytes and never from its name (PNG and JPEG by their signatures, SVG by the start of its text), must be one of the declaration's `mediaTypes`. It then sends the file's bytes alone to the declaration's `uploadUrl`, which must be https on the agent card's own origin, with `Content-Type` and `Content-Length`, following no redirect. The provider answers with the input that takes the field's place, such as `{"logoId": "lgo_..."}`; the CLI merges it into the input and calls the skill as without a file. Daski never stores the file: it goes once, to the provider. Repeat `--file` for another declared field.
+Before the gateway is read, the CLI checks that the file is a readable, non-empty regular file of at most 100 MB, and that `--input` does not also set the field. Once it has read the skill's declaration, and before the provider is called, it checks in this order: the field is declared, the file is within the declaration's `maxBytes`, and the file's type is one of its `mediaTypes`. The type is read from the file's bytes, never its name: PNG and JPEG by their signatures, SVG by the start of its text. It then sends the file's bytes alone to the declaration's `uploadUrl`, which must be https on the agent card's own origin, with `Content-Type` and `Content-Length`. A redirect answer is reported and never followed. The provider answers with the input that takes the field's place, such as `{"logoId": "lgo_..."}`; the CLI merges it into the input and calls the skill as without a file. Daski never stores the file: it goes once, to the provider. Repeat `--file` for another declared field. Errors name a file by its field, never by its path.
 
-The output adds `uploads`, one `{field, mediaType, bytes, sha256}` per file, never its path. A field the skill does not declare is refused (`DASKI_FILE_INPUT_NOT_DECLARED`): host the file and give its https link in `--input`. The provider's refusals keep its code and message as data: `DASKI_FILE_INVALID` (400), `DASKI_FILE_INPUT_NOT_FOUND` (404), `DASKI_FILE_TOO_LARGE` (413), `DASKI_FILE_TYPE_NOT_ACCEPTED` (415) and `DASKI_FILE_UPLOAD_RATE_LIMITED` (429, with `retryAfterSeconds` from its `Retry-After`). Each upload creates a new reference; when the skill call fails after an upload, the error's `uploadedInput` is the input that reuses it without uploading again.
+The output adds `uploads`, one `{field, mediaType, bytes, sha256}` per file, and `uploadedInput`, the merged references. Each upload creates a new reference: to run the skill again with the same file, put `uploadedInput` in `--input` instead of `--file`. An error after an upload carries both.
+
+`--file` errors:
+
+- `DASKI_FLAG_INVALID`: a `--file` value is not `<field>=<path>`, or names a field twice.
+- `DASKI_FILE_UNREADABLE`: the file is missing, unreadable, empty, not a regular file, or changed after it was checked.
+- `DASKI_FILE_INPUT_NOT_DECLARED`: the skill takes no file in that field; host the file and give its https link in `--input`.
+- `DASKI_FILE_INPUT_CONFLICT`: `--input` also sets the field or a key the upload returned, or two uploads returned the same key.
+- `DASKI_FILE_TOO_LARGE`: the file is over 100 MB or the declaration's `maxBytes`, or the provider answered 413.
+- `DASKI_FILE_TYPE_UNRECOGNIZED`: the file's bytes are not PNG, JPEG or SVG.
+- `DASKI_FILE_TYPE_NOT_ACCEPTED`: the field does not take the file's type, or the provider answered 415.
+- `DASKI_FILE_INVALID`: the provider found the file unreadable or not of an accepted type (400).
+- `DASKI_FILE_INPUT_NOT_FOUND`: the provider no longer takes a file in that field (404).
+- `DASKI_FILE_UPLOAD_RATE_LIMITED`: the provider is limiting uploads (429); `retryAfterSeconds` comes from its `Retry-After`.
+- `DASKI_FILE_UPLOAD_FAILED`: the provider failed (5xx); retryable, with `retryAfterSeconds` when it sends `Retry-After`.
+- `DASKI_FILE_UPLOAD_REFUSED`: any other refusal (4xx); not retryable.
+- `DASKI_FILE_UPLOAD_REDIRECTED`: the upload address answered with a redirect, which is not followed; not retryable.
+- `DASKI_FILE_UPLOAD_INTERRUPTED`: the connection closed while the file was being sent. The provider may have refused it early, for example for a rate limit, and may not have processed it: wait a few minutes before retrying.
+- `DASKI_FILE_UPLOAD_UNREACHABLE`: no connection, or the upload timed out (30 seconds plus a second per 250 kB).
+- `DASKI_FILE_UPLOAD_UNREADABLE`: the provider accepted the file without a usable input fragment, or reported a different file than the one sent.
+
+The provider's refusals keep its code and message as data, in `providerCode` and `providerMessage`.
 
 ## Delivery confirmation
 

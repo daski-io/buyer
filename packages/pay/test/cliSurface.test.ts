@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { inputFlag, listFlag, parseArgs } from "../src/cli/args.js";
+import { assertKnownFlags, inputFlag, listFlag, parseArgs } from "../src/cli/args.js";
 import { CliError } from "../src/cli/errors.js";
 import { gatewayRefusalRemediation, stillBeingDelivered } from "../src/gateway/client.js";
 import { purchaseFailure } from "../src/gateway/purchase.js";
@@ -84,6 +84,23 @@ test("the new commands refuse unknown flags and missing values before doing anyt
   assert.equal(JSON.parse(subcommand.stdout).error, "DASKI_UNKNOWN_SUBCOMMAND");
   const wait = daski(["free-skill", "--provider", "8327", "--skill", "get-pricing", "--wait", "soon", "--json"]);
   assert.equal(JSON.parse(wait.stdout).error, "DASKI_FLAG_INVALID");
+});
+
+test("a flag named like a built-in property is an unknown flag, never an inherited one", () => {
+  const names = ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__", "isPrototypeOf"];
+  for (const name of names) {
+    const parsed = parseArgs(["doctor", `--${name}`, "x", "--json"]);
+    assert.throws(() => assertKnownFlags(parsed.flags, ["json"]),
+      (error: unknown) => code("DASKI_UNKNOWN_FLAG")(error) && (error as CliError).message.includes(`--${name}`), name);
+    assert.deepEqual(listFlag(parsed.lists, name), ["x"], name);
+  }
+  assert.deepEqual(listFlag(parseArgs([]).lists, "constructor"), [], "no flag given, no value");
+  for (const [command, name] of [["free-skill", "constructor"], ["free-skill", "__proto__"], ["doctor", "toString"],
+    ["budget", "valueOf"], ["order", "hasOwnProperty"]] as const) {
+    const run = daski([command, ...(command === "order" ? ["status", "ord_9"] : []), `--${name}`, "--json"]);
+    assert.notEqual(run.status, 0, `${command} --${name}`);
+    assert.equal(JSON.parse(run.stdout).error, "DASKI_UNKNOWN_FLAG", `${command} --${name}`);
+  }
 });
 
 test("--input is one JSON object, inline or from --input-file, never both", () => {
