@@ -492,6 +492,8 @@ test("a file-input declaration is read only when every part is valid; the skill 
     ["another port", [{ ...valid, uploadUrl: "https://provider.example:8443/files/m/p/logoUrl" }], card],
     ["credentials", [{ ...valid, uploadUrl: "https://user:pw@provider.example/files/m/p/logoUrl" }], card],
     ["a fragment", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logoUrl#x` }], card],
+    ["an empty fragment", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logoUrl#` }], card],
+    ["a # in the query", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logoUrl?a=1#` }], card],
     ["a control character", [{ ...valid, uploadUrl: `${ORIGIN}/files/m/p/logo\tUrl` }], card],
     ["an address over 2,048 characters", [{ ...valid, uploadUrl: `${ORIGIN}/${"a".repeat(2_048)}` }], card],
     ["a wildcard media type", [{ ...valid, mediaTypes: ["image/*"] }], card],
@@ -582,9 +584,12 @@ test("two files for two declared fields are both uploaded and merged; two upload
     const same = fakeFetch(preview, {}, (bytes, headers, url) => created({ artId: url.endsWith("/frontUrl") ? "art_1" : "art_2" })(bytes, headers));
     await assert.rejects(runFreeSkill({ ...studio, files: [`frontUrl=${front}`, `backUrl=${back}`], fetch: same.impl }), (error: unknown) => {
       const { message, remediation, details } = error as CliError;
+      // Neither stored reference is lost: each upload's input, by field.
       return code("DASKI_FILE_INPUT_CONFLICT")(error) && message === "The uploads for frontUrl and backUrl both returned artId." &&
-        !/--input/.test(message) && /one of these files at a time/.test(remediation) &&
-        JSON.stringify(details.uploadedInput) === JSON.stringify({ artId: "art_1" }) && (details.uploads as unknown[]).length === 2;
+        !/--input/.test(message) && /one of these files at a time/.test(remediation) && /uploadedInputs/.test(remediation) &&
+        JSON.stringify(details.uploadedInputs) === JSON.stringify([
+          { field: "frontUrl", input: { artId: "art_1" } }, { field: "backUrl", input: { artId: "art_2" } }]) &&
+        !("uploadedInput" in details) && (details.uploads as unknown[]).length === 2;
     });
     assert.equal(same.sent.some((item) => item.url.startsWith(`${ORIGIN}/a2a/`)), false, "the skill was not called");
   });

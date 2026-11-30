@@ -324,11 +324,16 @@ const REUSE = "put uploadedInput in --input instead of --file";
  */
 function withUploads(error: unknown, uploads: UploadSummary[], uploadedInput: Record<string, unknown>): unknown {
   if (!(error instanceof CliError) || uploads.length === 0) return error;
+  // Uploads whose inputs could not be merged are listed one by one instead (uploadedInputs).
+  const perField = Array.isArray(error.details.uploadedInputs);
   return new CliError({
     code: error.code,
     message: error.message,
-    remediation: `${error.remediation} Already uploaded: uploads. To retry without uploading again, ${REUSE}.`,
-    details: { ...error.details, uploads, uploadedInput },
+    remediation: perField
+      ? `${error.remediation} Already uploaded: uploads, with each one's input in uploadedInputs. To retry with one ` +
+        "of them without uploading it again, put its input in --input instead of its --file."
+      : `${error.remediation} Already uploaded: uploads. To retry without uploading again, ${REUSE}.`,
+    details: { ...error.details, uploads, ...(perField ? {} : { uploadedInput }) },
     exitCode: error.exitCode,
   });
 }
@@ -368,6 +373,7 @@ export async function runFreeSkill(options: FreeSkillOptions): Promise<Record<st
   const uploads: UploadSummary[] = [];
   const uploadedInput: Record<string, unknown> = {};
   const returnedBy: Record<string, string> = {};
+  const uploadedInputs: { field: string; input: Record<string, unknown> }[] = [];
   try {
     const fileFields = target.fileInputs.map((item) => item.field);
     for (const { file, declaration } of checked) {
@@ -382,8 +388,9 @@ export async function runFreeSkill(options: FreeSkillOptions): Promise<Record<st
       }
       const upload = await uploadFile(file, declaration, fileFields, fetchImpl);
       uploads.push(upload.summary);
+      uploadedInputs.push({ field: file.field, input: upload.input });
       const keys = Object.keys(upload.input);
-      // Two uploads that return the same key cannot both be used; the first one's reference is kept.
+      // Two uploads that return the same key cannot both be merged; each one's reference is reported.
       const twice = keys.filter((key) => Object.hasOwn(uploadedInput, key));
       if (twice.length > 0) {
         const earlier = [...new Set(twice.map((key) => returnedBy[key]!))].join(", ");
@@ -391,7 +398,7 @@ export async function runFreeSkill(options: FreeSkillOptions): Promise<Record<st
           code: "DASKI_FILE_INPUT_CONFLICT",
           message: `The uploads for ${earlier} and ${file.field} both returned ${twice.join(", ")}.`,
           remediation: `The skill was not called: the input can hold only one ${twice.join(", ")}. Attach one of these files at a time.`,
-          details: { field: file.field, fields: twice },
+          details: { field: file.field, fields: twice, uploadedInputs },
         });
       }
       Object.assign(uploadedInput, upload.input);

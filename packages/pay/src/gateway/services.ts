@@ -101,13 +101,14 @@ function httpsOrigin(url: string | null): string | null {
 
 /**
  * An upload address the CLI may send a file to: at most 2,048 characters
- * without control characters, https on the card's origin, no credentials, no
- * fragment. Returned in its normalized form (lowercase host, no default port),
- * as the gateway publishes it.
+ * without control characters or "#", https on the card's origin, no
+ * credentials. Returned in its normalized form (lowercase host, no default
+ * port), as the gateway publishes it.
  */
 function uploadAddress(value: unknown, cardOrigin: string): string | null {
+  // "#" itself, not only a fragment: an empty one parses to no hash and would be kept.
   if (typeof value !== "string" || value.length < 1 || value.length > MAX_UPLOAD_URL ||
-    /[\u0000-\u001f\u007f]/.test(value)) return null;
+    /[\u0000-\u001f\u007f]/.test(value) || value.includes("#")) return null;
   try {
     const url = new URL(value);
     if (url.protocol !== "https:" || url.origin !== cardOrigin || url.username || url.password || url.hash) return null;
