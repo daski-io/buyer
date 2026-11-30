@@ -95,10 +95,23 @@ These are the MCP tools `daski_list_assets` and `daski_use_asset`, for managing 
 
 ```bash
 daski free-skill --provider <id> --skill <skillId> [--service <slug>] \
-  [--input '<json>' | --input-file <file.json>] [--output <file>] --json
+  [--input '<json>' | --input-file <file.json>] [--file <field>=<path>]... [--output <file>] --json
 ```
 
 Calls a provider's public free skill, such as a server price preview, on the provider's own A2A endpoint. No wallet is used and nothing is paid or ordered. The CLI finds the service in the gateway's public service registry and the endpoint in the service's agent card, then sends JSON-RPC `SendMessage` with the header `A2A-Version: 1.0`, the input as a `{"kind": "data", "data": {...}}` part and the skill id in the message metadata under `https://daski.io/a2a/v1`. The endpoint must be https on the agent card's own origin, and no redirect is followed. Name the service with `--service <slug>` when the provider offers the skill in more than one. The answer, `result` and `providerMessage`, is provider-authored data.
+
+### Attaching a file
+
+Some free skills take a link to a file, such as a merchandise preview's `logoUrl`. When the skill declares that field as a file input (`fileInputs` in its `freeSkills` entry of the public service registry), `--file <field>=<path>` attaches a local file instead of a link:
+
+```bash
+daski free-skill --provider <id> --skill preview-merchandise \
+  --input '{"selections": [...]}' --file logoUrl=./logo.png --json
+```
+
+The CLI checks the file before sending anything: the field must be declared, `--input` must not also set it, its size must be within the declaration's `maxBytes`, and its type, read from its bytes and never from its name (PNG and JPEG by their signatures, SVG by the start of its text), must be one of the declaration's `mediaTypes`. It then sends the file's bytes alone to the declaration's `uploadUrl`, which must be https on the agent card's own origin, with `Content-Type` and `Content-Length`, following no redirect. The provider answers with the input that takes the field's place, such as `{"logoId": "lgo_..."}`; the CLI merges it into the input and calls the skill as without a file. Daski never stores the file: it goes once, to the provider. Repeat `--file` for another declared field.
+
+The output adds `uploads`, one `{field, mediaType, bytes, sha256}` per file, never its path. A field the skill does not declare is refused (`DASKI_FILE_INPUT_NOT_DECLARED`): host the file and give its https link in `--input`. The provider's refusals keep its code and message as data: `DASKI_FILE_INVALID` (400), `DASKI_FILE_INPUT_NOT_FOUND` (404), `DASKI_FILE_TOO_LARGE` (413), `DASKI_FILE_TYPE_NOT_ACCEPTED` (415) and `DASKI_FILE_UPLOAD_RATE_LIMITED` (429, with `retryAfterSeconds` from its `Retry-After`). Each upload creates a new reference; when the skill call fails after an upload, the error's `uploadedInput` is the input that reuses it without uploading again.
 
 ## Delivery confirmation
 

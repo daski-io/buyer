@@ -11,6 +11,13 @@
  * signed or allowed to widen what a command does: an asset action is still
  * authorized and checked by the gateway, and a free skill is free by
  * construction.
+ *
+ * A free skill may declare file inputs (`freeSkills[].fileInputs`): input
+ * fields that take an HTTPS link to a file and also accept the file itself,
+ * uploaded to the provider. A declaration is read only when every part of it
+ * is valid, and its upload address only when it is https on the agent card's
+ * own origin; anything else is left out, as the gateway leaves it out, and
+ * the skill is still listed.
  */
 import { CliError } from "../cli/errors.js";
 
@@ -26,11 +33,24 @@ export interface OwnerAction {
   destructive: boolean;
 }
 
+/** A skill input field that also takes the file itself, uploaded to the provider. */
+export interface FileInput {
+  /** The input field that takes an HTTPS link to the file. */
+  field: string;
+  /** Lowercase `type/subtype` values, without parameters. */
+  mediaTypes: string[];
+  maxBytes: number;
+  /** https, on the agent card's own origin, without credentials or a fragment. */
+  uploadUrl: string;
+}
+
 export interface FreeSkill {
   skillId: string;
   name: string;
   description: string | null;
   documentationUrl: string | null;
+  /** Empty when the skill declares none, or its declaration is malformed. */
+  fileInputs: FileInput[];
 }
 
 export interface ServiceSkill {
@@ -59,11 +79,66 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 const text = (value: unknown): string | null => typeof value === "string" ? value : null;
 
+const FILE_FIELD = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const MEDIA_TYPE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,126}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,126}$/;
+const MAX_FILE_INPUTS = 4;
+const MAX_MEDIA_TYPES = 16;
+/** The largest file any declaration may accept: 100 MB. */
+export const MAX_FILE_INPUT_BYTES = 104_857_600;
+const MAX_UPLOAD_URL = 2_048;
+
+/** The agent card's origin, when its URL is https. */
+function httpsOrigin(url: string | null): string | null {
+  if (url === null) return null;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** An upload address the CLI may send a file to: https on the card's origin, no credentials, no fragment. */
+function uploadAddress(value: unknown, cardOrigin: string): string | null {
+  if (typeof value !== "string" || value.length > MAX_UPLOAD_URL || value.includes("#")) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "https:" || url.username || url.password || url.origin !== cardOrigin) return null;
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A free skill's `fileInputs`: 1 to 4 entries with distinct fields, each
+ * valid. A declaration with any invalid part is left out whole: the CLI never
+ * uploads under a declaration it could only read in part.
+ */
+export function parseFileInputs(value: unknown, agentCardUrl: string | null): FileInput[] {
+  const cardOrigin = httpsOrigin(agentCardUrl);
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_FILE_INPUTS || cardOrigin === null) return [];
+  const parsed: FileInput[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) return [];
+    const { field, mediaTypes, maxBytes } = item;
+    if (typeof field !== "string" || !FILE_FIELD.test(field) || parsed.some((entry) => entry.field === field)) return [];
+    if (!Array.isArray(mediaTypes) || mediaTypes.length < 1 || mediaTypes.length > MAX_MEDIA_TYPES ||
+      !mediaTypes.every((type) => typeof type === "string" && MEDIA_TYPE.test(type))) return [];
+    if (typeof maxBytes !== "number" || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FILE_INPUT_BYTES) return [];
+    const uploadUrl = uploadAddress(item.uploadUrl, cardOrigin);
+    if (uploadUrl === null) return [];
+    parsed.push({ field, mediaTypes: [...mediaTypes] as string[], maxBytes, uploadUrl });
+  }
+  return parsed;
+}
+
 function parseService(value: unknown): PublicService | undefined {
   if (!isRecord(value) || typeof value.providerAgentId !== "string" || typeof value.serviceId !== "string") {
     return undefined;
   }
   const service = isRecord(value.service) ? value.service : {};
+  const agentCardUrl = text(value.agentCardUrl);
   const skills = (Array.isArray(value.skills) ? value.skills : []).flatMap((item): ServiceSkill[] => {
     if (!isRecord(item) || typeof item.skillId !== "string") return [];
     const contract = isRecord(item.contract) ? item.contract : {};
@@ -96,13 +171,14 @@ function parseService(value: unknown): PublicService | undefined {
       name: text(item.name) ?? item.skillId,
       description: text(item.description),
       documentationUrl: text(item.documentationUrl),
+      fileInputs: parseFileInputs(item.fileInputs, agentCardUrl),
     }];
   });
   return {
     providerAgentId: value.providerAgentId,
     serviceId: value.serviceId.toLowerCase(),
     slug: text(service.slug) ?? value.serviceId,
-    agentCardUrl: text(value.agentCardUrl),
+    agentCardUrl,
     skills,
     ownerActions,
     freeSkills,

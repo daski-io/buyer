@@ -6,7 +6,7 @@
  * and a remediation. Nothing here signs anything: the commands do, and only
  * through the §4 validator.
  */
-import { assertKnownFlags, boolFlag, inputFlag, parseArgs, requireFlag, stringFlag } from "../cli/args.js";
+import { assertKnownFlags, boolFlag, inputFlag, listFlag, parseArgs, requireFlag, stringFlag } from "../cli/args.js";
 import { CliError } from "../cli/errors.js";
 import { emit, emitError } from "../cli/output.js";
 import { runBuy } from "../commands/buy.js";
@@ -90,9 +90,13 @@ Commands
                                       mode-600 file under ~/.daski/results (or --output), never
                                       to stdout
   free-skill --provider <id> --skill <skillId> [--service <slug>] [--input '<json>' | --input-file <file.json>]
-             [--output <file>] [--wait <seconds>]
+             [--file <field>=<path>]... [--output <file>] [--wait <seconds>]
                                       Call a provider's public free skill, such as get-pricing;
-                                      no wallet, nothing is paid or ordered
+                                      no wallet, nothing is paid or ordered. --file attaches a
+                                      local file to a field the skill declares as a file input
+                                      (e.g. --file logoUrl=./logo.png): its size and type are
+                                      checked, it is uploaded to the provider, and the reference
+                                      returned takes the field's place in the input
   sign-payment --challenge <file.json> [--provider <id> --outcome <id>]
                                       Validate, recompute, sign; print the paymentPayload
 
@@ -115,7 +119,7 @@ active configuration path. See https://github.com/daski-io/buyer#readme
 `;
 
 async function main(argv: string[]): Promise<number> {
-  const { command, flags } = parseArgs(argv);
+  const { command, flags, lists } = parseArgs(argv);
   const json = boolFlag(flags, "json");
   const output = { json };
 
@@ -294,7 +298,7 @@ async function main(argv: string[]): Promise<number> {
     }
 
     case "free-skill": {
-      assertKnownFlags(flags, ["json", "profile", "provider", "skill", "service", "input", "input-file", "output", "wait"]);
+      assertKnownFlags(flags, ["json", "profile", "provider", "skill", "service", "input", "input-file", "file", "output", "wait"]);
       const wait = stringFlag(flags, "wait");
       if (wait !== undefined && !/^\d{1,3}$/.test(wait)) {
         throw new CliError({ code: "DASKI_FLAG_INVALID", message: "--wait takes whole seconds, 0 to 999.",
@@ -302,7 +306,8 @@ async function main(argv: string[]): Promise<number> {
       }
       emit(await runFreeSkill({ profile: shared.profile, json, providerAgentId: requireFlag(flags, "provider"),
         skillId: requireFlag(flags, "skill"), service: stringFlag(flags, "service"), input: inputFlag(flags),
-        output: stringFlag(flags, "output"), waitSeconds: wait === undefined ? undefined : Number(wait) }), output);
+        files: listFlag(lists, "file"), output: stringFlag(flags, "output"),
+        waitSeconds: wait === undefined ? undefined : Number(wait) }), output);
       return 0;
     }
 
