@@ -285,8 +285,10 @@ test("--file uploads the file to the declared address, merges the returned logoI
   });
 });
 
-test("an SVG and a JPEG are typed by their content, not their name", async () => {
+test("an SVG, a JPEG and a PDF are typed by their content, not their name", async () => {
   assert.equal(sniffMediaType(SVG), "image/svg+xml");
+  assert.equal(sniffMediaType(Buffer.from("%PDF-1.7\n%\xe2\xe3\n1 0 obj", "latin1")), "application/pdf");
+  assert.equal(sniffMediaType(Buffer.from(" %PDF-1.7", "latin1")), null, "the signature starts the file, as the provider reads it");
   assert.equal(sniffMediaType(JPEG), "image/jpeg");
   assert.equal(sniffMediaType(PNG), "image/png");
   assert.equal(sniffMediaType(Buffer.from("<html><svg></svg></html>")), null);
@@ -302,7 +304,7 @@ test("an SVG and a JPEG are typed by their content, not their name", async () =>
 
 test("a file the CLI cannot type, or one the field does not take, is refused before it is sent", async () => {
   await withFiles(async (write) => {
-    // Not PNG, JPEG or SVG by content, whatever its name: refused once the declaration is read, before the provider is called.
+    // Not PNG, JPEG, SVG or PDF by content, whatever its name: refused once the declaration is read, before the provider is called.
     const text = write("logo.png", Buffer.from("not an image"));
     const untyped = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
     await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${text}`], fetch: untyped.impl }), code("DASKI_FILE_TYPE_UNRECOGNIZED"));
@@ -339,6 +341,20 @@ test("a file the CLI cannot type, or one the field does not take, is refused bef
       await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${jpeg}`], fetch: impl }),
         (error: unknown) => code("DASKI_FILE_TYPE_NOT_ACCEPTED")(error) && (error as CliError).details.mediaType === "image/jpeg");
       assert.equal(sent.length, 1, "only the registry was read");
+
+      // A PDF where the field takes PDFs, as a certified translation's documentUrl does: sent as application/pdf.
+      declaration.mediaTypes = ["application/pdf"];
+      const pdf = write("certificate.pdf", Buffer.from("%PDF-1.7\n1 0 obj\n<< /Type /Page >>\nendobj\n%%EOF\n", "latin1"));
+      const pdfFetch = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+      const printedPdf = await runFreeSkill({ ...merch, files: [`logoUrl=${pdf}`], fetch: pdfFetch.impl });
+      assert.equal(pdfFetch.sent.find((item) => item.url === UPLOAD_URL)!.headers["content-type"], "application/pdf");
+      assert.equal((printedPdf.uploads as { mediaType: string }[])[0]!.mediaType, "application/pdf");
+      // A PDF where the field takes only images: typed, then refused as not accepted, before the provider is called.
+      declaration.mediaTypes = ["image/png"];
+      const refusedPdf = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+      await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${pdf}`], fetch: refusedPdf.impl }),
+        (error: unknown) => code("DASKI_FILE_TYPE_NOT_ACCEPTED")(error) && (error as CliError).details.mediaType === "application/pdf");
+      assert.equal(refusedPdf.sent.length, 1, "only the registry was read");
 
       // Larger than the declared limit: refused from its size, before anything is sent.
       declaration.mediaTypes = saved.mediaTypes;

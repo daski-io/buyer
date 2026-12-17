@@ -3,7 +3,17 @@
 Notable changes to `@daski/pay` and `@daski/x402-scheme`. The two packages
 share a version.
 
-## 0.5.19 — unreleased
+## 0.5.20 — unreleased
+
+### @daski/pay
+
+- **`daski free-skill … --file` sends a PDF.** The CLI now reads a file whose bytes start with the `%PDF-` signature as `application/pdf`, the way the provider reads it, so a field that takes PDFs, such as a certified translation's `documentUrl` in `prepare-translation`, gets the file instead of `DASKI_FILE_TYPE_UNRECOGNIZED`. A field that takes only images still refuses a PDF before anything is sent, with `DASKI_FILE_TYPE_NOT_ACCEPTED`. `DASKI_FILE_TYPE_UNRECOGNIZED` now means the bytes are not PNG, JPEG, SVG or PDF. Seen on the sandbox on 2026-12-17: an agent buying a certified translation had to post its PDF to the provider's upload address by hand.
+
+### @daski/x402-scheme
+
+- Version moves with @daski/pay; no change.
+
+## 0.5.19 — npm `latest` and `next` (2026-11-30)
 
 ### @daski/pay
 

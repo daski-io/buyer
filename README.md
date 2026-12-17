@@ -28,7 +28,7 @@ The buyer side of Daski: a CLI for purchasing service outcomes and the x402 clie
 Install the release pinned by your gateway, state where the CLI runs, then diagnose the existing configuration before choosing a signer:
 
 ```bash
-npm install -g @daski/pay@0.5.19
+npm install -g @daski/pay@0.5.20
 export DASKI_HOST_CLASS=durable   # or ephemeral on an agent-managed, shared, or resettable host
 daski doctor --json
 ```
@@ -109,7 +109,7 @@ daski free-skill --provider <id> --skill preview-merchandise \
   --input '{"selections": [...]}' --file logoUrl=./logo.png --json
 ```
 
-Before the gateway is read, the CLI checks that the file is a readable, non-empty regular file of at most 100 MB, and that `--input` does not also set the field. Once it has read the skill's declaration, and before the provider is called, it checks in this order: the field is declared, the file is within the declaration's `maxBytes`, and the file's type is one of its `mediaTypes`. The type is read from the file's bytes, never its name: PNG and JPEG by their signatures, SVG by the start of its text. It then sends the file's bytes alone, with `Content-Type` and `Content-Length`, to the declaration's `uploadUrl`, which must be https on the agent card's own origin and contain no `#`. A redirect answer is reported and never followed. The provider answers with the input that takes the field's place, such as `{"logoId": "lgo_..."}`; the CLI merges it into the input and calls the skill as without a file. Daski never stores the file: it goes once, to the provider. Repeat `--file` for another declared field. Errors name a file by its field, never by its path.
+Before the gateway is read, the CLI checks that the file is a readable, non-empty regular file of at most 100 MB, and that `--input` does not also set the field. Once it has read the skill's declaration, and before the provider is called, it checks in this order: the field is declared, the file is within the declaration's `maxBytes`, and the file's type is one of its `mediaTypes`. The type is read from the file's bytes, never its name: PNG, JPEG and PDF by their signatures, SVG by the start of its text. It then sends the file's bytes alone, with `Content-Type` and `Content-Length`, to the declaration's `uploadUrl`, which must be https on the agent card's own origin and contain no `#`. A redirect answer is reported and never followed. The provider answers with the input that takes the field's place, such as `{"logoId": "lgo_..."}`; the CLI merges it into the input and calls the skill as without a file. Daski never stores the file: it goes once, to the provider. Repeat `--file` for another declared field. Errors name a file by its field, never by its path.
 
 The output adds `uploads`, one `{field, mediaType, bytes, sha256}` per file, and `uploadedInput`, the merged references. Each upload creates a new reference: to run the skill again with the same file, put `uploadedInput` in `--input` instead of `--file`. An error after an upload carries both; when two uploads returned the same key, it lists each upload's input by field in `uploadedInputs` instead, so neither reference is lost.
 
@@ -120,7 +120,7 @@ The output adds `uploads`, one `{field, mediaType, bytes, sha256}` per file, and
 - `DASKI_FILE_INPUT_NOT_DECLARED`: the skill takes no file in that field; host the file and give its https link in `--input`.
 - `DASKI_FILE_INPUT_CONFLICT`: `--input` also sets the field or a key the upload returned, or two uploads returned the same key.
 - `DASKI_FILE_TOO_LARGE`: the file is over 100 MB or the declaration's `maxBytes`, or the provider answered 413.
-- `DASKI_FILE_TYPE_UNRECOGNIZED`: the file's bytes are not PNG, JPEG or SVG.
+- `DASKI_FILE_TYPE_UNRECOGNIZED`: the file's bytes are not PNG, JPEG, SVG or PDF.
 - `DASKI_FILE_TYPE_NOT_ACCEPTED`: the field does not take the file's type, or the provider answered 415.
 - `DASKI_FILE_INVALID`: the provider found the file unreadable or not of an accepted type (400).
 - `DASKI_FILE_INPUT_NOT_FOUND`: the provider no longer takes a file in that field (404).
