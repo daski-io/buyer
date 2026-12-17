@@ -6,8 +6,8 @@
  * The skill's declaration (`freeSkills[].fileInputs` in the gateway's public
  * service registry) names the field, the media types, the size limit and the
  * provider's upload address. The CLI checks the file locally first: its size
- * from the file system and its type from its bytes (PNG and JPEG by their
- * signatures, SVG by the start of its text), never from its name. Only then
+ * from the file system and its type from its bytes (PNG, JPEG and PDF by
+ * their signatures, SVG by the start of its text), never from its name. Only then
  * does it send the bytes, and nothing else, to the upload address:
  *
  *   POST <uploadUrl>
@@ -33,7 +33,8 @@ const FIELD = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const HEAD_BYTES = 4_096;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 /** The types the CLI can tell from a file's bytes. */
-const RECOGNIZED = "PNG, JPEG or SVG";
+const RECOGNIZED = "PNG, JPEG, SVG or PDF";
+const PDF_SIGNATURE = Buffer.from("%PDF-", "latin1");
 /** The upload's answer is a small JSON object; anything longer is not read. */
 const MAX_ANSWER_BYTES = 64 * 1024;
 /** The keys of the input fragment an upload returns, and the longest string value read. */
@@ -111,13 +112,15 @@ export function parseFileArguments(values: readonly string[]): FileArgument[] {
 }
 
 /**
- * The media type a file's bytes show: PNG and JPEG by their signatures, SVG
- * when its text, after an XML declaration, comments and a DOCTYPE, starts with
- * an `<svg` element. This is the provider's own reading of a logo's format, so
- * a file the CLI sends as one type is not refused as another.
+ * The media type a file's bytes show: PNG, JPEG and PDF by their signatures,
+ * SVG when its text, after an XML declaration, comments and a DOCTYPE, starts
+ * with an `<svg` element. These are the providers' own readings (a logo's
+ * format, a document's `%PDF-` header), so a file the CLI sends as one type is
+ * not refused as another.
  */
 export function sniffMediaType(bytes: Buffer): string | null {
   if (bytes.length >= 8 && bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return "image/png";
+  if (bytes.length >= 5 && bytes.subarray(0, 5).equals(PDF_SIGNATURE)) return "application/pdf";
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
   const head = bytes.subarray(0, HEAD_BYTES).toString("utf8").replace(/^﻿/, "");
   const stripped = head.replace(/^\s*(<\?xml[^>]*\?>\s*)?((<!--[\s\S]*?-->|<!DOCTYPE[^>[]*(\[[\s\S]*?\])?\s*>)\s*)*/i, "");
