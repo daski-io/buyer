@@ -58,6 +58,45 @@ takes a reviewed buyer release. The weekly Circle CLI workflow is an early
 warning: Circle's setup installs its latest release at once, so an agent may
 run a build before CI has seen it. Dispatch the workflow with the version an
 agent reports to check that one.
+### Which buyer releases need a new live qualification
+
+A live qualification covers a Circle review module and a Circle CLI build,
+not one buyer version (decided 2026-12-19). The review module is the code that
+runs a review in its own child process:
+`packages/pay/src/signers/circleReview.ts`, `circleReviewChild.ts` and
+`circleReviewTransport.ts`. `packages/pay/package.json` declares its hash as
+`daski.circleReviewModule`, so every published `@daski/pay` carries it in
+npm's metadata (`npm view @daski/pay@<version> daski`). The hash is the
+SHA-256 of a JSON object that maps each file's path to the SHA-256 of its
+text with LF line ends (`scripts/circle-review-module.mjs`). CI checks the
+declaration (`npm run circle-review-module`); after a change to the module,
+`npm run circle-review-module -- --write` declares the new hash. The package
+proof refuses a packed `@daski/pay` that does not declare its source's hash.
+
+A buyer release needs no live qualification when its declared hash and the
+Circle CLI build of the last live run are both unchanged. The release
+coordinator then only installs the published package and checks that it
+lists that build among its qualified builds: no purchase, no review and no
+Circle sign-in. A buyer release needs a new live run when:
+
+- the review module changes, which includes `CIRCLE_REVIEW_QUALIFIED_BUILDS`
+  in `circleReview.ts`, so adding a build is such a change; or
+- the Circle CLI build the coordinator qualifies with changes.
+
+A release published before the declaration existed (0.5.20 and earlier) is
+qualified by its version, as before.
+
+Changes elsewhere in the confirm command's Circle flow
+(`commands/confirmation.ts`) do not change the hash. Every CI run covers that
+flow with the command-level tests in `test/directConfirmation.test.ts`. They
+run `confirmOrder` with `--submit`, check the journal, then run `--resume`,
+through the real review child, a stub `@circle-fin/cli` installed as npm
+installs it, and the fake of Circle's API (`test/circleVendorApi.ts`).
+Nothing leaves the machine. A stub is no qualified build, so the test that
+restores a refused run passes `confirmOrder` its own qualified-builds list,
+which names the stub's hash. The other test keeps the buyer's own list and
+shows that the stub's refused run stays open and `--resume` only reads.
+
 If vendor history cannot expose an exact-call transaction ID or idempotency-key
 mapping after a timeout, record that limitation and retain the unresolved journal;
 do not manufacture a fresh key or claim execution conformance from estimation.

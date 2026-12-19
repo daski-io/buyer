@@ -44,7 +44,7 @@
  */
 import { randomUUID } from "node:crypto";
 import {
-  circleProgressOf, circleRunSentNothing, createCircleReviewAdapter, type CircleLookup, type DirectReviewSubmissionAdapter,
+  CIRCLE_REVIEW_QUALIFIED_BUILDS, circleProgressOf, circleRunSentNothing, createCircleReviewAdapter, type CircleLookup, type DirectReviewSubmissionAdapter,
 } from "../signers/circleReview.js";
 import type { CircleReviewProgress } from "../signers/circleReviewTransport.js";
 import { circleChainName, loginHint } from "../signers/circleAgent.js";
@@ -325,9 +325,15 @@ function latest(record: OrderRecord): OrderRecord {
   return findByIntent(record.intentId) ?? record;
 }
 
+/**
+ * `qualifiedBuilds` are the Circle CLI builds whose failed run can show that
+ * nothing was sent (circleRunSentNothing). Only the command-level test of the
+ * review child, which runs a stub CLI that is no qualified build, names its own.
+ */
 export async function confirmOrder(context: CommandContext, record: OrderRecord, options: ConfirmationOptions,
   factsReader = readConfirmationFacts,
-  directAdapter: () => DirectReviewSubmissionAdapter = createCircleReviewAdapter): Promise<Record<string, unknown>> {
+  directAdapter: () => DirectReviewSubmissionAdapter = createCircleReviewAdapter,
+  qualifiedBuilds: Readonly<Record<string, string>> = CIRCLE_REVIEW_QUALIFIED_BUILDS): Promise<Record<string, unknown>> {
   const handle = record.handle ?? options.handle;
   if (options.qualifyCircleExecution && !options.submit) throw new CliError({
     code: "DASKI_CIRCLE_CONFORMANCE_REFUSED", message: "Circle conformance qualification requires explicit submission.",
@@ -335,7 +341,7 @@ export async function confirmOrder(context: CommandContext, record: OrderRecord,
   const directAction = Boolean(options.estimate || options.submit || (options.resume && (options.submission === "direct" || record.confirmationTx?.vendor)));
   if (directAction) {
     const signer = await context.resolveSigner();
-    return withOrderLock(record.intentId, () => manageCircleReview(context, latest(record), options, signer.describe(), factsReader, directAdapter));
+    return withOrderLock(record.intentId, () => manageCircleReview(context, latest(record), options, signer.describe(), factsReader, directAdapter, qualifiedBuilds));
   }
   if (options.tx !== undefined || options.check || options.abandon) {
     // Only --check signs (the gateway's check authorization); the signer is
@@ -541,7 +547,8 @@ export async function confirmOrder(context: CommandContext, record: OrderRecord,
 
 async function manageCircleReview(context: CommandContext, record: OrderRecord, options: ConfirmationOptions,
   signer: SignerDescription, factsReader: typeof readConfirmationFacts,
-  adapterFactory: () => DirectReviewSubmissionAdapter): Promise<Record<string, unknown>> {
+  adapterFactory: () => DirectReviewSubmissionAdapter,
+  qualifiedBuilds: Readonly<Record<string, string>>): Promise<Record<string, unknown>> {
   const tracked = record.confirmationTx;
   const handle = record.handle ?? options.handle;
   if (options.qualifyCircleExecution && (context.profile.chainId !== 84532 || process.env.DASKI_CONFORMANCE_SPEND_OK !== "1")) throw new CliError({
@@ -601,7 +608,7 @@ async function manageCircleReview(context: CommandContext, record: OrderRecord, 
     result = await adapter.submit(request);
   } catch (error) {
     const progress = circleProgressOf(error);
-    if (progress && circleRunSentNothing(progress)) {
+    if (progress && circleRunSentNothing(progress, qualifiedBuilds)) {
       // Circle executes only an approved challenge, and a qualified build sent
       // no approval: nothing can run, so the prepared review is restored as it was.
       updateOrder(record.intentId, { confirmationTx: tracked });

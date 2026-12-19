@@ -66,7 +66,9 @@ believes that a run sent nothing only of a qualified build: one whose review
 requests were reviewed request by request. `CIRCLE_REVIEW_QUALIFIED_BUILDS`
 lists each by the exact SHA-256 of its `dist/index.js`. Today that is 1.2.0
 alone (`feb24e3d404b41bfda54ff69b397c892a3c007487f7831904c2617d036afd9b9`). A
-build is added only by a reviewed buyer release. A build is identified by the
+build is added only by a reviewed buyer release. The list is part of the
+Circle review module, so adding a build changes the module's declared hash and
+needs a new live qualification ([conformance](conformance.md#which-buyer-releases-need-a-new-live-qualification)). A build is identified by the
 hash of the CLI's entry bundle, `dist/index.js`, alone: its installed
 dependencies are not hashed, and npm resolves them at install time
 (`node-forge ^1.3.1` and the transitive ranges), so two installs of one

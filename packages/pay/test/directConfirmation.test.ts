@@ -6,10 +6,11 @@ import { EAS_REVIEW_PROFILES } from "../src/chain/easProfiles.js";
  * observed only on matching evidence, and the CLI never sends anything.
  */
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { test, type TestContext } from "node:test";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { privateKeyToAccount } from "viem/accounts";
 import { encodeEventTopics, encodeFunctionData, keccak256, type Address, type Hex } from "viem";
 import { canonicalHash, type SignerDescription, type TypedDataRequest } from "@daski/x402-scheme";
@@ -23,7 +24,7 @@ import type { CommandContext } from "../src/context.js";
 import { DEFAULT_CONFIG, EAS_PREDEPLOY } from "../src/config.js";
 import { parseGatewayMetadata } from "../src/gateway/metadata.js";
 import { findByIntent, updateOrder, upsertOrder, type OrderRecord } from "../src/store/orders.js";
-import { CIRCLE_REVIEW_QUALIFIED_BUILDS, createCircleReviewAdapter, spawnCircleReview } from "../src/signers/circleReview.js";
+import { CIRCLE_REVIEW_QUALIFIED_BUILDS, circleReviewRunner, createCircleReviewAdapter, spawnCircleReview } from "../src/signers/circleReview.js";
 import { buildOf, escapeSink, vendorPackage } from "./circleVendorFixtures.js";
 
 const code = (wanted: string) => (error: unknown): boolean => error instanceof CliError && error.code === wanted;
@@ -1270,6 +1271,127 @@ test("a build that is not qualified ends UNKNOWN when its approval escapes the r
         code("DASKI_CONFIRMATION_TX_PENDING"), `${channel}: never submitted again while open`);
     });
   }
+});
+
+/**
+ * A stand-in for @circle-fin/cli 1.2.0: `wallet execute` and `transaction
+ * list` make the requests the real CLI makes, in its order
+ * (circleReviewTransport.ts), through the fetch the review child gives it, and
+ * Circle's answers come from the fake API (circleVendorApi.ts). Nothing leaves
+ * the machine. Its build is no qualified build.
+ */
+const STUB_CIRCLE_CLI = `
+const args = process.argv.slice(2);
+const flag = (name) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
+const root = "https://agentic-wallet.circle.com/proxy/" + (flag("--chain") === "BASE" ? "live" : "test");
+async function call(method, path, body) {
+  const response = await fetch(root + path, body === undefined ? { method }
+    : { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  if (!response.ok) { process.stderr.write("Circle answered " + response.status + "\\n"); process.exit(1); }
+  return (await response.json()).data;
+}
+if (args[0] === "wallet" && args[1] === "execute" && !args.includes("--estimate")) {
+  const { wallets } = await call("GET", "/v1/w3s/wallets");
+  const wallet = wallets.find((w) => w.address.toLowerCase() === flag("--address").toLowerCase());
+  const { challengeId } = await call("POST", "/v1/w3s/user/transactions/contractExecution", { walletId: wallet.id,
+    sourceAddress: flag("--address"), blockchain: flag("--chain"), contractAddress: flag("--contract"),
+    abiFunctionSignature: args[2], abiParameters: [args[3]], idempotencyKey: flag("--idempotency-key"), feeLevel: "MEDIUM" });
+  await call("GET", "/v1/w3s/sdk/user/challenges/" + challengeId);
+  await call("POST", "/v1/w3s/sdk/user/challenges/" + challengeId + "/approve", {});
+  const { challenge } = await call("GET", "/v1/w3s/user/challenges/" + challengeId);
+  const { transaction } = await call("GET", "/v1/w3s/transactions/" + challenge.correlationIds[0]);
+  process.stdout.write(JSON.stringify({ data: transaction }));
+} else if (args[0] === "transaction" && args[1] === "list") {
+  process.stdout.write(JSON.stringify({ data: await call("GET", "/v1/w3s/transactions") }));
+} else process.exit(2);
+`;
+
+/** The stub installed as npm installs @circle-fin/cli, and the buyer's own review adapter running it through the real review child. */
+function stubCircle(t: TestContext) {
+  const installed = vendorPackage(t, { version: "1.2.0" }, STUB_CIRCLE_CLI);
+  const home = mkdtempSync(join(tmpdir(), "daski-circle-stub-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const log = join(home, "requests.jsonl"), api = join(home, "api.json");
+  writeFileSync(log, "");
+  /** What the fake API answers the next run: a refusal of the execution request, or the whole review. */
+  const answer = (refuseExecution: boolean) => writeFileSync(api, JSON.stringify({ wallet: payer.address,
+    encryptionKey: randomBytes(32).toString("base64"), publicKey: "unused", txHash: TX, log, refuseExecution }));
+  answer(false);
+  const run = circleReviewRunner({ execArgv: ["--import", new URL("./circleVendorApi.js", import.meta.url).href],
+    env: { PATH: [installed.bin, process.env.PATH].join(delimiter), HOME: home, CIRCLE_REVIEW_TEST_API: api } });
+  return {
+    installed, answer,
+    adapter: () => createCircleReviewAdapter({ entry: installed.entry, run }),
+    /** What reached Circle, without the wallet listing every command reads first. */
+    requests: () => readFileSync(log, "utf8").split("\n").filter(Boolean)
+      .map(line => JSON.parse(line) as { method: string; url: string; body?: string })
+      .map(({ method, url, body }) => ({ route: `${method} ${new URL(url).pathname.replace("/proxy/test", "")}`, body }))
+      .filter(({ route }) => route !== "GET /v1/w3s/wallets"),
+  };
+}
+
+test("command level: --submit journals the review, runs it in the review child through an installed Circle CLI, and --resume closes it read-only", async t => {
+  const circle = stubCircle(t);
+  // The stub is no qualified build; only a list that names it can show that its refused run sent nothing.
+  const qualified = { "1.2.0": buildOf(circle.installed.entry) };
+  assert.ok(!Object.values(CIRCLE_REVIEW_QUALIFIED_BUILDS).includes(qualified["1.2.0"]));
+  await withStore(async record => {
+    const { context, chain, gateway } = fixture("contract");
+    context.metadata = async () => circleExecution();
+    const confirm = (extra: Record<string, unknown>) => confirmOrder(context, current(), { ...options, ...extra }, factsReader(), circle.adapter, qualified);
+    await confirmOrder(context, record, { ...options, confirmation: "Confirmed" }, factsReader(), circle.adapter, qualified);
+    const prepared = current().confirmationTx!;
+    // Circle refuses the execution request: no challenge, no approval, so the prepared review is restored as it was.
+    circle.answer(true);
+    await assert.rejects(confirm({ submit: true, approveCallHash: prepared.callHash }), code("DASKI_CIRCLE_REVIEW_NOT_STARTED"));
+    assert.deepEqual(current().confirmationTx, prepared);
+    assert.deepEqual(circle.requests().map(r => r.route), ["POST /v1/w3s/user/transactions/contractExecution"]);
+    // Submitted again, the whole review runs once.
+    circle.answer(false);
+    const submitted = await confirm({ submit: true, approveCallHash: prepared.callHash });
+    assert.deepEqual([submitted.state, submitted.transactionId, submitted.txHash, submitted.vendorState], ["submitted", "tx-1", TX, "COMPLETE"]);
+    const sent = circle.requests().slice(1);
+    assert.deepEqual(sent.map(r => r.route), [
+      "POST /v1/w3s/user/transactions/contractExecution",
+      "GET /v1/w3s/sdk/user/challenges/challenge-1",
+      "POST /v1/w3s/sdk/user/challenges/challenge-1/approve",
+      "GET /v1/w3s/user/challenges/challenge-1",
+      "GET /v1/w3s/transactions/tx-1",
+    ]);
+    // The journal names what Circle received: the idempotency key, the approved call's exact calldata, the build that ran and its identities.
+    const journal = current().confirmationTx!, execution = JSON.parse(sent[0]!.body!) as Record<string, unknown>;
+    assert.equal(execution.idempotencyKey, journal.vendor!.idempotencyKey);
+    assert.equal(execution.callData, prepared.call!.calldata);
+    assert.ok(!("abiFunctionSignature" in execution) && !("abiParameters" in execution));
+    assert.deepEqual([journal.state, journal.callHash, journal.vendor!.build, journal.vendor!.challengeId, journal.vendor!.transactionId, journal.vendor!.hashes],
+      ["submitted", prepared.callHash, buildOf(circle.installed.entry), "challenge-1", "tx-1", [TX]]);
+    await assert.rejects(confirm({ submit: true, approveCallHash: prepared.callHash }), code("DASKI_CONFIRMATION_TX_PENDING"), "never sent twice while open");
+    // --resume reads Circle's history through the same child and the chain, and closes the review once it is final.
+    chain.receipt = receipt();
+    gateway.check = { confirmedCurrent: { state: "Confirmed", currentUid: UID }, finalizedBlock: block(50) };
+    const observed = await confirm({ resume: true });
+    assert.equal(observed.state, "observed");
+    assert.equal(current().confirmationTx?.state, "observed");
+    assert.deepEqual(circle.requests().slice(6).map(r => r.route), ["GET /v1/w3s/transactions"], "--resume executes nothing");
+  });
+});
+
+test("command level: with the buyer's own qualified builds, the stub's refused run stays open and --resume only reads", async t => {
+  const circle = stubCircle(t);
+  circle.answer(true);
+  await withStore(async record => {
+    const { context } = fixture("contract");
+    context.metadata = async () => circleExecution();
+    await confirmOrder(context, record, { ...options, confirmation: "Confirmed" }, factsReader(), circle.adapter);
+    const prepared = current().confirmationTx!;
+    await assert.rejects(confirmOrder(context, current(), { ...options, submit: true, approveCallHash: prepared.callHash }, factsReader(), circle.adapter),
+      (error: unknown) => error instanceof CliError && error.code === "DASKI_CIRCLE_REVIEW_UNKNOWN" && /not a qualified build/.test(error.message));
+    assert.equal(current().confirmationTx?.state, "submitted");
+    assert.equal(current().confirmationTx?.vendor?.build, buildOf(circle.installed.entry));
+    const resumed = await confirmOrder(context, current(), { ...options, resume: true }, factsReader(), circle.adapter);
+    assert.equal(resumed.state, "submitted");
+    assert.deepEqual(circle.requests().map(r => r.route), ["POST /v1/w3s/user/transactions/contractExecution", "GET /v1/w3s/transactions"]);
+  });
 });
 
 test("a Circle run that cannot create its progress file starts nothing and restores the prepared review", async () => {

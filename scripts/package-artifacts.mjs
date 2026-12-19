@@ -7,6 +7,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { circleReviewModuleHash, declaredCircleReviewModule } from "./circle-review-module.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const hash = value => "sha256:" + createHash("sha256").update(value).digest("hex");
@@ -33,6 +34,8 @@ export function verifyPackageProof(proof, root = ROOT) {
   const checks = { packedCliVersion: "PASS", packedDoctor: "PASS", packedChallengeRefusal: "PASS", missingPackedEntrypoint: "REJECTED", externalNetwork: "NOT_USED" };
   if (Object.entries(checks).some(([key, value]) => proof.executions?.[key] !== value)) throw new Error("Required packed execution proof is missing");
   if (!Array.isArray(proof.packages) || proof.packages.length !== 2) throw new Error("Both exact candidate package proofs are required");
+  // Release tooling reads the review module's hash from npm (docs/conformance.md): the packed manifest must declare this source's.
+  if (proof.circleReviewModule !== circleReviewModuleHash(root)) throw new Error("Package proof does not bind the Circle review module's hash");
   for (const name of ["x402-scheme", "pay"]) {
     const manifest = JSON.parse(readFileSync(join(root, "packages", name, "package.json"), "utf8"));
     const matches = proof.packages.filter(p => p.name === manifest.name && p.version === manifest.version);
@@ -48,7 +51,7 @@ export function verifyPackageProof(proof, root = ROOT) {
 
 export function provePackageBuild(output = join(ROOT, ".scratch/package-proof/proof.json"), root = ROOT) {
   if (!resolve(output).startsWith(resolve(root) + "/")) throw new Error("Package proof output must stay in the repository");
-  const source = inputs(root), toolchain = { node: process.version, npm: run("npm", ["--version"], root).trim(),
+  const source = inputs(root), circleReviewModule = circleReviewModuleHash(root), toolchain = { node: process.version, npm: run("npm", ["--version"], root).trim(),
     typescript: JSON.parse(readFileSync(join(root, "node_modules/typescript/package.json"))).version };
   // Removed source files must not survive as stale distributable JavaScript.
   for (const name of ["x402-scheme", "pay"]) {
@@ -82,6 +85,9 @@ export function provePackageBuild(output = join(ROOT, ".scratch/package-proof/pr
       run("tar", ["-xzf", tarball, "-C", installed, "--strip-components=1"], root);
       const actual = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
       if (actual.name !== manifest.name || actual.version !== manifest.version) throw new Error("Packed manifest differs from candidate");
+      if (name === "pay" && declaredCircleReviewModule(actual) !== circleReviewModule) {
+        throw new Error("Packed @daski/pay does not declare its Circle review module's hash; run npm run circle-review-module -- --write");
+      }
       for (const file of packed.files.filter(file => file.path.startsWith("dist/"))) {
         if (hash(readFileSync(join(installed, file.path))) !== build[`packages/${name}/${file.path}`]) throw new Error("Packed JavaScript differs from verified build");
       }
@@ -117,7 +123,7 @@ export function provePackageBuild(output = join(ROOT, ".scratch/package-proof/pr
     if (broken.status === 0) throw new Error("Broken packed CLI was not rejected");
     if (fingerprint(source) !== fingerprint(inputs(root)) || fingerprint(build) !== fingerprint(compiled(root))) throw new Error("Candidate changed during package qualification");
     const proof = { schemaVersion: 1, status: "PASS", source, sourceHash: fingerprint(source),
-      compiled: build, compiledHash: fingerprint(build), toolchain, packages,
+      compiled: build, compiledHash: fingerprint(build), toolchain, packages, circleReviewModule,
       executions: { packedCliVersion: "PASS", packedDoctor: "PASS", packedChallengeRefusal: "PASS", missingPackedEntrypoint: "REJECTED", externalNetwork: "NOT_USED" } };
     mkdirSync(dirname(resolve(output)), { recursive: true }); writeFileSync(resolve(output), JSON.stringify(proof, null, 2) + "\n");
     verifyPackageProof(proof, root);
