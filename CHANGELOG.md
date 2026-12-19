@@ -3,6 +3,16 @@
 Notable changes to `@daski/pay` and `@daski/x402-scheme`. The two packages
 share a version.
 
+## Unreleased
+
+### @daski/pay
+
+- **The package declares the hash of its Circle review module.** `package.json` carries `daski.circleReviewModule`, the hash of the three files that run a Circle wallet review in its child process (`signers/circleReview.ts`, `circleReviewChild.ts`, `circleReviewTransport.ts`). A buyer release whose hash and Circle CLI build are unchanged needs no new live Circle qualification ([conformance](docs/conformance.md#which-buyer-releases-need-a-new-live-qualification)). CI checks the declaration, and the package proof checks that the packed package carries it. No change to what the CLI does.
+
+### @daski/x402-scheme
+
+- No change.
+
 ## 0.5.20 — unreleased
 
 ### @daski/pay

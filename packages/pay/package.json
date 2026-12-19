@@ -56,5 +56,8 @@
   },
   "optionalDependencies": {
     "@napi-rs/keyring": "2.0.0"
+  },
+  "daski": {
+    "circleReviewModule": "sha256:ea4a4066e66784520cafb3a164feee13a8c622e5d723b153d6244a9f6a91ec35"
   }
 }

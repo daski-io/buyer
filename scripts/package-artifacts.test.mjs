@@ -20,6 +20,8 @@ test("publishable artifact proof rejects stale output and exercises the actual p
   const undoctored = structuredClone(proof); delete undoctored.executions.packedDoctor;
   assert.throws(() => verifyPackageProof(undoctored), /execution proof is missing/);
   assert.throws(() => verifyPackageProof({ ...proof, packages: [] }), /Both exact candidate package proofs/);
+  assert.match(proof.circleReviewModule, /^sha256:[a-f0-9]{64}$/);
+  assert.throws(() => verifyPackageProof({ ...proof, circleReviewModule: "sha256:" + "0".repeat(64) }), /Circle review module's hash/);
   const output = join(root, "packages/pay/dist/version.js"), original = readFileSync(output);
   try {
     writeFileSync(output, Buffer.concat([original, Buffer.from("\n// changed after qualification\n")]));
