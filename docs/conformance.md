@@ -86,9 +86,22 @@ Circle sign-in. A buyer release needs a new live run when:
 A release published before the declaration existed (0.5.20 and earlier) is
 qualified by its version, as before.
 
-Changes elsewhere in the confirm command's Circle flow
-(`commands/confirmation.ts`) do not change the hash. Every CI run covers that
-flow with the command-level tests in `test/directConfirmation.test.ts`. They
+#### What the hash covers, and what guards the rest
+
+The hash covers exactly three files: `packages/pay/src/signers/circleReview.ts`,
+`circleReviewChild.ts` and `circleReviewTransport.ts`. It does not cover:
+
+- the submit, restore and resume decisions in `commands/confirmation.ts`
+  (`manageCircleReview`, the restore of a prepared review after a run that
+  sent nothing, and `resumeCircleReview`);
+- `vendorEnvironment` in `signers/circleAgent.ts`, which builds the review
+  child's environment;
+- the resolved dependencies (the lockfile's tree) and the compiler.
+
+`confirmation.ts` changes often for reasons unrelated to Circle, so hashing it
+would bring back a live qualification, and a Circle sign-in, for most buyer
+releases. The guard for what the hash does not cover is the command-level
+tests in `test/directConfirmation.test.ts`, which every CI run executes. They
 run `confirmOrder` with `--submit`, check the journal, then run `--resume`,
 through the real review child, a stub `@circle-fin/cli` installed as npm
 installs it, and the fake of Circle's API (`test/circleVendorApi.ts`).
@@ -96,6 +109,10 @@ Nothing leaves the machine. A stub is no qualified build, so the test that
 restores a refused run passes `confirmOrder` its own qualified-builds list,
 which names the stub's hash. The other test keeps the buyer's own list and
 shows that the stub's refused run stays open and `--resume` only reads.
+
+Follow-up: at the next change to the review module, move the Circle flow of
+`confirmation.ts` (submit, restore and resume) into a hashed file, so the
+hash covers those decisions too.
 
 If vendor history cannot expose an exact-call transaction ID or idempotency-key
 mapping after a timeout, record that limitation and retain the unresolved journal;
