@@ -3,17 +3,18 @@
 Notable changes to `@daski/pay` and `@daski/x402-scheme`. The two packages
 share a version.
 
-## Unreleased
+## 0.5.21 — unreleased
 
 ### @daski/pay
 
+- **`daski free-skill … --file` sends an STL file.** The CLI now reads a 3D model as `model/stl`, so a field that takes one gets the file instead of `DASKI_FILE_TYPE_UNRECOGNIZED`. A binary STL is one whose size is exactly 84 bytes plus 50 for each triangle it counts, at least one; this is checked first, because some binary files also begin with `solid`. An ASCII STL begins with `solid`, holds at least one complete facet and ends with an `endsolid` line. A truncated file is not recognized. A field that does not take STL still refuses it before anything is sent, with `DASKI_FILE_TYPE_NOT_ACCEPTED`. How PNG, JPEG, SVG and PDF files are recognized is unchanged. The advice for a file over a field's limit now suits a model as well as an image.
 - **The package declares the hash of its Circle review module.** `package.json` carries `daski.circleReviewModule`, the hash of the three files that run a Circle wallet review in its child process (`signers/circleReview.ts`, `circleReviewChild.ts`, `circleReviewTransport.ts`). A buyer release whose hash and Circle CLI build are unchanged needs no new live Circle qualification ([conformance](docs/conformance.md#which-buyer-releases-need-a-new-live-qualification)). CI checks the declaration, and the package proof checks that the packed package carries it. No change to what the CLI does.
 
 ### @daski/x402-scheme
 
-- No change.
+- Version moves with @daski/pay; no change.
 
-## 0.5.20 — unreleased
+## 0.5.20 — npm `latest` and `next` (2026-12-17)
 
 ### @daski/pay
 

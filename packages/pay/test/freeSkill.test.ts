@@ -302,9 +302,123 @@ test("an SVG, a JPEG and a PDF are typed by their content, not their name", asyn
   });
 });
 
+/** A binary STL whose header holds `header` and whose count says `count`; `triangles` are really there. */
+function binaryStl(header: string, triangles: number, count = triangles): Buffer {
+  const bytes = Buffer.alloc(84 + 50 * triangles);
+  bytes.write(header, 0, 80, "latin1");
+  bytes.writeUInt32LE(count, 80);
+  return bytes;
+}
+const FACET = "  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n      vertex 1.5e+1 0 0\n      vertex 0 -2.5 0\n" +
+  "    endloop\n  endfacet\n";
+const asciiStl = (body: string, name = " part") => Buffer.from(`solid${name}\n${body}endsolid${name}\n`, "latin1");
+
+test("an STL is typed by its structure: binary first, then ASCII, and never when truncated", () => {
+  const typed: [string, Buffer][] = [
+    ["binary", binaryStl("Exported by CAD", 12)],
+    ["binary, one triangle", binaryStl("", 1)],
+    ["binary whose header begins with solid", binaryStl("solid part", 12)],
+    ["ASCII", asciiStl(FACET)],
+    ["ASCII without a name", asciiStl(FACET, "")],
+    ["ASCII with CRLF line ends", Buffer.from(asciiStl(FACET + FACET).toString("latin1").replaceAll("\n", "\r\n"), "latin1")],
+    ["ASCII without a final line end", asciiStl(FACET).subarray(0, -1)],
+    ["ASCII padded with spaces", Buffer.concat([asciiStl(FACET), Buffer.alloc(9_000, " ")])],
+    ["ASCII with an undefined normal", asciiStl(FACET.replace("0 0 1", "nan nan nan"))],
+    ["ASCII, two solids, the first empty", Buffer.concat([asciiStl("", " a"), asciiStl(FACET, " b")])],
+  ];
+  for (const [name, bytes] of typed) assert.equal(sniffMediaType(bytes), "model/stl", name);
+
+  const solid = binaryStl("solid part", 12);
+  const text = asciiStl(FACET + FACET);
+  const untyped: [string, Buffer][] = [
+    ["binary, truncated", binaryStl("part", 12).subarray(0, -1)],
+    ["binary, cut inside its preamble", binaryStl("part", 12).subarray(0, 83)],
+    ["binary beginning with solid, truncated", solid.subarray(0, -50)],
+    ["binary with bytes after its triangles", Buffer.concat([solid, Buffer.alloc(1)])],
+    ["binary, zero triangles", binaryStl("solid part", 0)],
+    ["binary, a count its size does not match", binaryStl("part", 12, 0xffff_ffff)],
+    ["ASCII, cut before endsolid", text.subarray(0, text.lastIndexOf("endsolid"))],
+    ["ASCII, cut inside endsolid", text.subarray(0, text.lastIndexOf("endsolid") + 5)],
+    ["ASCII, cut inside a facet", text.subarray(0, text.lastIndexOf("vertex"))],
+    ["ASCII, zero facets", asciiStl("")],
+    ["ASCII, only an incomplete facet", asciiStl(FACET.replace("    endloop\n", ""))],
+    ["ASCII, a facet of two vertices", asciiStl(FACET.replace("      vertex 0 0 0\n", ""))],
+    ["prose that begins with solid", Buffer.from("solid advice\nendsolid is not enough\n")],
+    ["a longer first word", Buffer.concat([Buffer.from("solidify\n"), asciiStl(FACET).subarray(6)])],
+  ];
+  for (const [name, bytes] of untyped) assert.equal(sniffMediaType(bytes), null, name);
+  assert.equal(sniffMediaType(asciiStl(FACET).subarray(0, 40), 400), null, "the first bytes of an ASCII STL do not show it whole");
+});
+
+test("an ASCII STL near 10 MB is typed in one pass, also when no facet is complete", () => {
+  const limit = 10_000_000;
+  const fill = (piece: string, last: string) =>
+    asciiStl(piece.repeat(Math.floor((limit - 200 - last.length) / piece.length)) + last);
+  // The whole file is read before the answer: many broken facets, with and without a complete one at the end.
+  const broken = "facet normal 0 0 1 outer loop vertex 0 0 0 vertex 1 0 0\n";
+  const slow: [string, Buffer, string | null][] = [
+    ["a model", fill(FACET, ""), "model/stl"],
+    ["a complete facet at the very end", fill(broken, FACET), "model/stl"],
+    ["no complete facet", fill(broken, ""), null],
+    ["one-letter words", fill("f ", ""), null],
+    ["one long word", fill("f", "\n"), null],
+    ["blank", fill(" ", "\n"), null],
+  ];
+  for (const [name, bytes, expected] of slow) {
+    assert.ok(bytes.length > 9_900_000 && bytes.length <= limit, name);
+    const started = performance.now();
+    assert.equal(sniffMediaType(bytes), expected, name);
+    const took = performance.now() - started;
+    // Milliseconds in practice; the margin is for a busy CI machine, and a quadratic pass would take hours.
+    assert.ok(took < 5_000, `${name} took ${Math.round(took)} ms`);
+  }
+});
+
+test("--file sends an STL as model/stl where the field takes one, and refuses it elsewhere before it is sent", async () => {
+  const merchService = registry.services.find((item) => item.service.slug === "logo-merchandise")!;
+  const declaration = (merchService.freeSkills[0] as unknown as { fileInputs: { mediaTypes: string[]; maxBytes: number }[] }).fileInputs[0]!;
+  const saved = { ...declaration };
+  await withFiles(async (write) => {
+    try {
+      declaration.mediaTypes = ["model/stl"];
+      // Longer than the first read, so the ASCII file is typed from all of it.
+      const ascii = asciiStl(FACET.repeat(200));
+      assert.ok(ascii.length > 8_192);
+      for (const [name, bytes] of [["binary.stl", binaryStl("solid part", 400)], ["ascii.stl", ascii]] as const) {
+        const { impl, sent } = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+        const printed = await runFreeSkill({ ...merch, files: [`logoUrl=${write(name, bytes)}`], fetch: impl });
+        const upload = sent.find((item) => item.url === UPLOAD_URL)!;
+        assert.equal(upload.headers["content-type"], "model/stl", name);
+        assert.deepEqual(upload.bytes, bytes, name);
+        assert.deepEqual(printed.uploads, [{ field: "logoUrl", mediaType: "model/stl", bytes: bytes.length, sha256: sha256(bytes) }]);
+      }
+      // Truncated: not typed, and the advice names the likely cause.
+      for (const [name, bytes] of [["cut-binary.stl", binaryStl("solid part", 400).subarray(0, -1)], ["cut-ascii.stl", ascii.subarray(0, -20)]] as const) {
+        const { impl, sent } = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+        await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${write(name, bytes)}`], fetch: impl }),
+          (error: unknown) => code("DASKI_FILE_TYPE_UNRECOGNIZED")(error) &&
+            /PNG, JPEG, SVG, PDF or STL/.test((error as CliError).message) && /truncated STL/.test((error as CliError).remediation), name);
+        assert.equal(sent.length, 1, "only the registry was read");
+      }
+      // Over the field's limit: the advice suits a model too.
+      declaration.maxBytes = 1_024;
+      await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${write("big.stl", ascii)}`], fetch: fakeFetch(preview).impl }),
+        (error: unknown) => code("DASKI_FILE_TOO_LARGE")(error) && /3D model with fewer triangles/.test((error as CliError).remediation));
+      // A field that takes only images refuses it as not accepted.
+      Object.assign(declaration, saved);
+      const refused = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
+      await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${write("part.stl", ascii)}`], fetch: refused.impl }),
+        (error: unknown) => code("DASKI_FILE_TYPE_NOT_ACCEPTED")(error) && (error as CliError).details.mediaType === "model/stl");
+      assert.equal(refused.sent.length, 1, "only the registry was read");
+    } finally {
+      Object.assign(declaration, saved);
+    }
+  });
+});
+
 test("a file the CLI cannot type, or one the field does not take, is refused before it is sent", async () => {
   await withFiles(async (write) => {
-    // Not PNG, JPEG, SVG or PDF by content, whatever its name: refused once the declaration is read, before the provider is called.
+    // Not PNG, JPEG, SVG, PDF or STL by content, whatever its name: refused once the declaration is read, before the provider is called.
     const text = write("logo.png", Buffer.from("not an image"));
     const untyped = fakeFetch(preview, {}, created({ logoId: LOGO_ID }));
     await assert.rejects(runFreeSkill({ ...merch, files: [`logoUrl=${text}`], fetch: untyped.impl }), code("DASKI_FILE_TYPE_UNRECOGNIZED"));

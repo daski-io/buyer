@@ -7,8 +7,9 @@
  * service registry) names the field, the media types, the size limit and the
  * provider's upload address. The CLI checks the file locally first: its size
  * from the file system and its type from its bytes (PNG, JPEG and PDF by
- * their signatures, SVG by the start of its text), never from its name. Only then
- * does it send the bytes, and nothing else, to the upload address:
+ * their signatures, SVG by the start of its text, STL by its structure), never
+ * from its name. Only then does it send the bytes, and nothing else, to the
+ * upload address:
  *
  *   POST <uploadUrl>
  *   Content-Type: <the detected media type>
@@ -33,8 +34,18 @@ const FIELD = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const HEAD_BYTES = 4_096;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 /** The types the CLI can tell from a file's bytes. */
-const RECOGNIZED = "PNG, JPEG, SVG or PDF";
+const RECOGNIZED = "PNG, JPEG, SVG, PDF or STL";
 const PDF_SIGNATURE = Buffer.from("%PDF-", "latin1");
+/** A binary STL: an 80-byte header, the triangle count (uint32, little-endian), then 50 bytes per triangle. */
+const STL_COUNT_OFFSET = 80;
+const STL_PREAMBLE_BYTES = 84;
+const STL_TRIANGLE_BYTES = 50;
+/** One ASCII STL facet, token by token; null stands for a coordinate. */
+const STL_FACET: readonly (string | null)[] = [
+  "facet", "normal", null, null, null, "outer", "loop",
+  "vertex", null, null, null, "vertex", null, null, null, "vertex", null, null, null,
+  "endloop", "endfacet",
+];
 /** The upload's answer is a small JSON object; anything longer is not read. */
 const MAX_ANSWER_BYTES = 64 * 1024;
 /** The keys of the input fragment an upload returns, and the longest string value read. */
@@ -111,20 +122,86 @@ export function parseFileArguments(values: readonly string[]): FileArgument[] {
   return parsed;
 }
 
+/** Space, tab, line feed, vertical tab, form feed or carriage return. */
+function isSpace(byte: number | undefined): boolean {
+  return byte === 0x20 || (byte !== undefined && byte >= 0x09 && byte <= 0x0d);
+}
+
+/** Whether `word` stands at `at` as a whole word: white space or the end follows it. */
+function wordAt(bytes: Buffer, at: number, word: string): boolean {
+  const end = at + word.length;
+  if (bytes.length < end) return false;
+  for (let i = 0; i < word.length; i += 1) if (bytes[at + i] !== word.charCodeAt(i)) return false;
+  return bytes.length === end || isSpace(bytes[end]);
+}
+
+/** Whether the token may be a number: a digit, sign or point first, or a bare `nan` or `inf`. */
+function isCoordinate(bytes: Buffer, start: number, end: number): boolean {
+  const first = bytes[start]!;
+  return (first >= 0x30 && first <= 0x39) || first === 0x2b || first === 0x2d || first === 0x2e ||
+    (end - start === 3 && /^(nan|inf)$/i.test(bytes.toString("latin1", start, end)));
+}
+
+/** A binary STL by its size, which its triangle count fixes exactly: the first 84 bytes are enough. */
+function isBinaryStl(head: Buffer, size: number): boolean {
+  if (head.length < STL_PREAMBLE_BYTES) return false;
+  const triangles = head.readUInt32LE(STL_COUNT_OFFSET);
+  return triangles >= 1 && size === STL_PREAMBLE_BYTES + STL_TRIANGLE_BYTES * triangles;
+}
+
+/**
+ * An ASCII STL, from the whole file: it begins with `solid`, its last line
+ * that is not blank begins with `endsolid`, and it holds at least one complete
+ * facet. One pass over the bytes at most, and it stops at the first complete
+ * facet; the provider checks the rest of the model.
+ */
+function isAsciiStl(bytes: Buffer): boolean {
+  if (!wordAt(bytes, 0, "solid")) return false;
+  let end = bytes.length;
+  while (end > 0 && isSpace(bytes[end - 1])) end -= 1;
+  let line = end;
+  while (line > 0 && bytes[line - 1] !== 0x0a && bytes[line - 1] !== 0x0d) line -= 1;
+  while (isSpace(bytes[line])) line += 1;
+  if (!wordAt(bytes, line, "endsolid")) return false;
+
+  let matched = 0;
+  let at = 0;
+  while (at < line) {
+    while (at < line && isSpace(bytes[at])) at += 1;
+    const start = at;
+    while (at < line && !isSpace(bytes[at])) at += 1;
+    if (at === start) break;
+    const expected = STL_FACET[matched]!;
+    if (expected === null ? isCoordinate(bytes, start, at) : wordAt(bytes, start, expected)) {
+      matched += 1;
+      if (matched === STL_FACET.length) return true;
+    } else {
+      matched = wordAt(bytes, start, "facet") ? 1 : 0;
+    }
+  }
+  return false;
+}
+
 /**
  * The media type a file's bytes show: PNG, JPEG and PDF by their signatures,
  * SVG when its text, after an XML declaration, comments and a DOCTYPE, starts
- * with an `<svg` element. These are the providers' own readings (a logo's
- * format, a document's `%PDF-` header), so a file the CLI sends as one type is
- * not refused as another.
+ * with an `<svg` element, and STL by its structure: binary before ASCII,
+ * because some binary files also begin with `solid`. These are the providers'
+ * own readings (a logo's format, a document's `%PDF-` header), so a file the
+ * CLI sends as one type is not refused as another.
+ *
+ * `bytes` is the whole file, or its first bytes with the file's `size`. Only
+ * an ASCII STL needs the whole file, so its first bytes alone show no type.
  */
-export function sniffMediaType(bytes: Buffer): string | null {
+export function sniffMediaType(bytes: Buffer, size = bytes.length): string | null {
   if (bytes.length >= 8 && bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return "image/png";
   if (bytes.length >= 5 && bytes.subarray(0, 5).equals(PDF_SIGNATURE)) return "application/pdf";
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
   const head = bytes.subarray(0, HEAD_BYTES).toString("utf8").replace(/^﻿/, "");
   const stripped = head.replace(/^\s*(<\?xml[^>]*\?>\s*)?((<!--[\s\S]*?-->|<!DOCTYPE[^>[]*(\[[\s\S]*?\])?\s*>)\s*)*/i, "");
-  return /^<svg[\s>]/i.test(stripped) ? "image/svg+xml" : null;
+  if (/^<svg[\s>]/i.test(stripped)) return "image/svg+xml";
+  if (isBinaryStl(bytes, size) || (bytes.length === size && isAsciiStl(bytes))) return "model/stl";
+  return null;
 }
 
 function unreadable(field: string, reason: string): CliError {
@@ -140,7 +217,7 @@ function tooLargeForField(field: string, bytes: number, maxBytes: number): CliEr
   return new CliError({
     code: "DASKI_FILE_TOO_LARGE",
     message: `The file for ${field} is ${bytes} bytes; ${field} takes at most ${maxBytes}.`,
-    remediation: "Nothing was sent. Send a smaller file, for example a PNG exported at a lower resolution.",
+    remediation: "Nothing was sent. Send a smaller file, for example an image at a lower resolution or a 3D model with fewer triangles.",
     details: { field, bytes, maxBytes },
   });
 }
@@ -208,7 +285,12 @@ export function inspectFile(argument: FileArgument): LocalFile {
       details: { field, bytes: size, maxFileInputBytes: MAX_FILE_INPUT_BYTES },
     });
   }
-  return { field, path, bytes: size, mediaType: sniffMediaType(bytes) };
+  let mediaType = sniffMediaType(bytes, size);
+  // Whether an ASCII STL is complete shows only at its end, so that one type is read whole.
+  if (mediaType === null && bytes.length < size && wordAt(bytes, 0, "solid")) {
+    mediaType = sniffMediaType(readFile(path, field, size).bytes);
+  }
+  return { field, path, bytes: size, mediaType };
 }
 
 /** `--input` and `--file` may not both give a field. */
@@ -257,7 +339,8 @@ export function checkFiles(
         code: "DASKI_FILE_TYPE_UNRECOGNIZED",
         message: `The file for ${field} is not a ${RECOGNIZED} file by its content.`,
         remediation: `Nothing was sent. --file sends ${RECOGNIZED} files, typed by their bytes, not their names; ` +
-          `${field} takes ${declaration.mediaTypes.join(", ")}. Convert the file, or host it and give its HTTPS link in --input.`,
+          `${field} takes ${declaration.mediaTypes.join(", ")}. Convert the file, or host it and give its HTTPS link in --input.` +
+          (declaration.mediaTypes.includes("model/stl") ? " A truncated STL file is not recognized: export it again." : ""),
         details: { field, accepted: declaration.mediaTypes },
       });
     }
